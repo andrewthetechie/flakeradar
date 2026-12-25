@@ -34,6 +34,11 @@ not log the warning. A 0.5 server sets no application name, so a 0.6 standby
 names a 0.5 leader in this warning. Stop every 0.5 server before you start 0.6.
 See [Upgrading to 0.6](../upgrading-to-0.6.md).
 
+A processing transaction that holds the transaction processing lock makes the
+leader wait. Once per such outage, the log holds one warning with the message
+`another Report-processing transaction holds the processing lock. This leader
+waits`.
+
 ## Steps
 
 1. If the answer is `"database":false`, repair the database first. See
@@ -47,10 +52,11 @@ See [Upgrading to 0.6](../upgrading-to-0.6.md).
    ```
 
 3. If reports stay pending, or the log names a session that is not FlakeRadar,
-   find the database session that holds the processor lock:
+   find the database sessions that hold the processor lock (`726300002`) or the
+   processing transaction lock (`726300005`):
 
    ```bash
-   docker compose exec db sh -c 'psql -U flakeradar -d "$POSTGRES_DB" -c "SELECT a.pid, a.client_addr, a.backend_start, a.state FROM pg_locks l JOIN pg_stat_activity a USING (pid) WHERE l.locktype = '\''advisory'\'' AND l.objid = 726300002 AND l.objsubid = 1 AND l.granted;"'
+   docker compose exec db sh -c 'psql -U flakeradar -d "$POSTGRES_DB" -c "SELECT a.pid, a.client_addr, a.backend_start, a.state, l.objid AS lock_key FROM pg_locks l JOIN pg_stat_activity a USING (pid) WHERE l.locktype = '\''advisory'\'' AND l.objid IN (726300002, 726300005) AND l.objsubid = 1 AND l.granted ORDER BY l.objid, a.pid;"'
    ```
 
 4. Compare `backend_start`, which is in UTC, with the time of your restart. A
@@ -60,6 +66,13 @@ See [Upgrading to 0.6](../upgrading-to-0.6.md).
    ```bash
    docker compose exec db sh -c 'psql -U flakeradar -d "$POSTGRES_DB" -c "SELECT pg_terminate_backend(PID);"'
    ```
+
+5. A session with `lock_key` `726300005` holds an open Report-processing
+   transaction. If the queue stays stuck and that session is `idle in
+   transaction` or started before the restart, end it with the same command.
+   Its transaction rolls back, the lock is released, and the pending Report is
+   processed on a later poll. Do not end a session that is actively processing
+   a Report from a working leader.
 
 For a release binary, restart the process with your service manager. Run the
 SQL with `psql "$FLAKERADAR_DATABASE_URL" -c '...'`.

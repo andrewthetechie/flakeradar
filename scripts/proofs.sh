@@ -75,7 +75,7 @@ run_verus() {
     printf '  curl -fsSLO https://github.com/verus-lang/verus/releases/download/release%%2F0.2026.12.20.7c69201/verus-0.2026.12.20.7c69201-x86-linux.zip\n' >&2
     printf '  mkdir -p ~/.local/opt/verus && unzip verus-0.2026.12.20.7c69201-x86-linux.zip -d ~/.local/opt/verus\n' >&2
     printf '  VERUS=~/.local/opt/verus/verus-x86-linux/verus scripts/proofs.sh verus\n' >&2
-    printf 'It needs the toolchain rust-toolchain.toml names: rustup toolchain install 1.100.1\n' >&2
+    printf 'It needs its own Rust 1.100.1 toolchain: rustup toolchain install 1.100.1\n' >&2
     return 2
   fi
   VERUS="$VERUS" proofs/verus/check.sh

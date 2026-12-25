@@ -27,10 +27,10 @@ use std::time::Duration;
 use flakeradar_core::model::ReportStatus;
 use flakeradar_db::{
     DATABASE_APPLICATION_NAME, DbError, WORKER_LOCK_KEY, clock::SharedMonotonic,
-    clock::SystemMonotonic, entities::reports, processing::ProcessOutcome,
-    processing::ProcessingSettings, processing::ProcessingTrace, processing::process_next,
-    processor_lock_holder, retention::PruneResult, retention::RetentionSettings,
-    retention::run_prune,
+    clock::SystemMonotonic, entities::reports, processing::ProcessAttempt,
+    processing::ProcessOutcome, processing::ProcessingSettings, processing::ProcessingTrace,
+    processing::process_next_attempt, processor_lock_holder, retention::PruneResult,
+    retention::RetentionSettings, retention::run_prune,
 };
 use sea_orm::DatabaseConnection;
 use tokio::task::JoinHandle;
@@ -53,7 +53,10 @@ pub use lock::{AdvisoryLock, LockSession};
 /// The loop holds [`DatabaseProcessor`]; a test substitutes its own to reach the
 /// loop's error and backoff paths without a database that fails on cue.
 pub trait ReportProcessor: fmt::Debug + Send + Sync {
-    /// Processes the oldest pending Report, or returns `None` when the queue is empty.
+    /// Processes the oldest pending Report, or returns `None` when none is available.
+    ///
+    /// `None` means either the queue is empty or another processing
+    /// transaction holds the processing lock and this leader waits.
     fn process_next(
         &self,
         pool: DatabaseConnection,
@@ -61,9 +64,12 @@ pub trait ReportProcessor: fmt::Debug + Send + Sync {
     ) -> BoxFuture<'static, Result<Option<ProcessOutcome>, DbError>>;
 }
 
-/// The real processor: [`flakeradar_db::processing::process_next`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct DatabaseProcessor;
+/// The real processor: [`flakeradar_db::processing::process_next_attempt`].
+#[derive(Debug, Default)]
+pub struct DatabaseProcessor {
+    /// Whether the last poll deferred to another processing transaction.
+    deferred: Arc<AtomicBool>,
+}
 
 /// The processing span of one claimed Report, with its trace context.
 fn report_trace(report: &reports::Model, queue_wait: Duration) -> ProcessingTrace {
@@ -83,12 +89,35 @@ impl ReportProcessor for DatabaseProcessor {
         pool: DatabaseConnection,
         settings: ProcessingSettings,
     ) -> BoxFuture<'static, Result<Option<ProcessOutcome>, DbError>> {
+        let deferred = Arc::clone(&self.deferred);
         Box::pin(async move {
             let settings = ProcessingSettings {
                 report_span: report_trace,
                 ..settings
             };
-            process_next(&pool, &settings).await
+            match process_next_attempt(&pool, &settings).await {
+                Ok(ProcessAttempt::Outcome(outcome)) => {
+                    deferred.store(false, Ordering::SeqCst);
+                    Ok(Some(*outcome))
+                }
+                Ok(ProcessAttempt::Empty) => {
+                    deferred.store(false, Ordering::SeqCst);
+                    Ok(None)
+                }
+                Ok(ProcessAttempt::Deferred) => {
+                    if !deferred.swap(true, Ordering::SeqCst) {
+                        tracing::warn!(
+                            name: "worker.processor.deferred",
+                            "another Report-processing transaction holds the processing lock. This leader waits",
+                        );
+                    }
+                    Ok(None)
+                }
+                Err(error) => {
+                    deferred.store(false, Ordering::SeqCst);
+                    Err(error)
+                }
+            }
         })
     }
 }
@@ -278,7 +307,7 @@ impl ReportWorker {
             lock,
             processing,
             settings,
-            processor: Arc::new(DatabaseProcessor),
+            processor: Arc::new(DatabaseProcessor::default()),
             pruner: None,
             waiter: Arc::new(TokioWaiter),
             monotonic: Arc::new(SystemMonotonic::new()),

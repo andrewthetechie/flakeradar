@@ -26,7 +26,7 @@ use crate::error::DbError;
 use crate::group_mapping::{self, MAPPING_LOCK_KEY};
 use crate::link::{self, LinkClaim};
 use crate::oauth;
-use crate::sql::{get, one, optional_timestamp, repos_from_json};
+use crate::sql::{get, one, optional_timestamp, repos_from_json, required_one};
 
 /// How many username candidates a first login tries before refusing.
 const USERNAME_ATTEMPTS: u32 = 50;
@@ -172,9 +172,7 @@ async fn lock_user(
     let Some(row) = one(
         transaction,
         "SELECT u.id, u.username, u.password_hash, u.disabled_at, u.access_level, \
-                u.all_repos, \
-                COALESCE((SELECT jsonb_agg(r.repo_name ORDER BY r.repo_name) \
-                            FROM user_repos r WHERE r.user_id = u.id), '[]'::jsonb) AS repos \
+                u.all_repos \
            FROM users u WHERE u.id = $1 FOR UPDATE OF u"
             .to_owned(),
         vec![Value::from(user_id)],
@@ -191,7 +189,16 @@ async fn lock_user(
             detail: format!("got '{access_text}'"),
         })?;
     let all_repos: bool = get(&row, "all_repos")?;
-    let repos_json: JsonValue = get(&row, "repos")?;
+    let repos_row = required_one(
+        transaction,
+        "SELECT COALESCE(jsonb_agg(r.repo_name ORDER BY r.repo_name), '[]'::jsonb) AS repos \
+           FROM user_repos r WHERE r.user_id = $1"
+            .to_owned(),
+        vec![Value::from(user_id)],
+        "the User Repo list",
+    )
+    .await?;
+    let repos_json: JsonValue = get(&repos_row, "repos")?;
     let repos = repos_from_json(&repos_json)?;
     Ok(Some(LockedUser {
         id: get(&row, "id")?,
@@ -792,9 +799,12 @@ pub async fn sign_in_with_wait(
     }
 
     // Clear a password before writing an identity, and remove an old identity
-    // before writing the replacement (the trigger checks both directions).
+    // before writing the replacement (the trigger checks both directions). The
+    // savepoint rolls all of it back when a concurrent login inserted the same
+    // identity first.
+    let identity_write = transaction.begin().await?;
     if converting {
-        transaction
+        identity_write
             .execute_raw(Statement::from_sql_and_values(
                 DbBackend::Postgres,
                 "UPDATE users SET password_hash = NULL, must_change_password = FALSE WHERE id = $1",
@@ -803,20 +813,20 @@ pub async fn sign_in_with_wait(
             .await?;
     }
     let had_identity = one(
-        &transaction,
+        &identity_write,
         "SELECT 1 AS found FROM user_identities WHERE user_id = $1".to_owned(),
         vec![Value::from(user_id)],
     )
     .await?
     .is_some();
-    transaction
+    identity_write
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
             "DELETE FROM user_identities WHERE user_id = $1",
             vec![Value::from(user_id)],
         ))
         .await?;
-    transaction
+    let identity_insert = identity_write
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
             "INSERT INTO user_identities \
@@ -830,7 +840,27 @@ pub async fn sign_in_with_wait(
                 Value::from(now),
             ],
         ))
-        .await?;
+        .await;
+    match identity_insert {
+        Ok(_) => identity_write.commit().await?,
+        Err(error)
+            if matches!(
+                error.sql_err(),
+                Some(sea_orm::SqlErr::UniqueConstraintViolation(_))
+            ) =>
+        {
+            identity_write.rollback().await?;
+            return commit_refusal(
+                transaction,
+                &actor,
+                facts.ip,
+                SignInRefusal::IdentityInUse,
+                now,
+            )
+            .await;
+        }
+        Err(error) => return Err(AuthError::Database(DbError::Database(error))),
+    }
 
     if converting {
         let _ = transaction

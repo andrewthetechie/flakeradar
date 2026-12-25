@@ -26,9 +26,11 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use chrono::Utc;
 use flakeradar_core::model::ReportStatus;
 use flakeradar_db::clock::{SharedClock, SharedMonotonic, SystemClock, SystemMonotonic};
 use flakeradar_db::processing::ProcessOutcome;
+use flakeradar_db::tracker_write_keys;
 use sea_orm::DatabaseConnection;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
@@ -162,7 +164,7 @@ impl Shared {
                 self.push(outcome);
                 return false;
             }
-            on_report_processed_with(
+            let completed = on_report_processed_with(
                 &self.pool,
                 &outcome,
                 &self.settings,
@@ -171,10 +173,62 @@ impl Shared {
                 stop,
             )
             .await;
-            true
+            if completed {
+                true
+            } else {
+                self.push(outcome);
+                false
+            }
         }
         .instrument(span)
         .await
+    }
+
+    /// Queues one outcome for the Tests and Jobs a stopped filing left pending.
+    ///
+    /// A process that stopped between candidates leaves their pending create
+    /// rows in `tracker_write_keys`, so the next leader, in this process or
+    /// another one, files them once.
+    async fn recover_pending_creates(&self) {
+        let now = self.clock.now().with_timezone(&Utc);
+        let targets = match tracker_write_keys::pending_creates(&self.pool, now).await {
+            Ok(targets) => targets,
+            Err(error) => {
+                tracing::warn!(
+                    name: "tracker.filing.pending_creates_unreadable",
+                    error = %error,
+                    "Tracker filing could not read its pending creates"
+                );
+                return;
+            }
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let mut touched_test_ids = Vec::new();
+        let mut touched_job_ids = Vec::new();
+        for target in targets {
+            match target.entity {
+                flakeradar_core::model::EntityKind::Test => touched_test_ids.push(target.entity_id),
+                flakeradar_core::model::EntityKind::Job => touched_job_ids.push(target.entity_id),
+            }
+        }
+        touched_test_ids.sort_unstable();
+        touched_job_ids.sort_unstable();
+        self.push(ProcessOutcome {
+            report_id: 0,
+            status: ReportStatus::Processed,
+            run_id: None,
+            counts: None,
+            touched_test_ids,
+            error: None,
+            touched_job_ids,
+            tier_changes: Vec::new(),
+            retry_count: 0,
+            trace: None,
+            repo: None,
+            project: None,
+        });
     }
 
     /// Starts a sync pass, or stamps the interval when the registry cannot be read.
@@ -239,6 +293,7 @@ impl Shared {
     }
 
     async fn run(&self, cancel: &CancellationToken) {
+        self.recover_pending_creates().await;
         let mut pass: Option<(SyncPass, tracing::Span)> = None;
         while !cancel.is_cancelled() {
             if pass.is_none() {
@@ -375,7 +430,7 @@ mod tests {
 
     use flakeradar_core::model::ReportStatus;
     use flakeradar_db::processing::ProcessOutcome;
-    use flakeradar_test_support::TestDb;
+    use flakeradar_test_support::{CapturedLog, TestDb};
     use sea_orm::ConnectionTrait as _;
     use tokio_util::sync::CancellationToken;
 
@@ -444,6 +499,37 @@ mod tests {
         let stop = CancellationToken::new();
         assert!(!worker.shared.advance_sync(&mut pass, &stop).await);
         assert_eq!(worker.queue().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_pending_create_read_leaves_the_queue_empty() {
+        let db = TestDb::new().await.expect("a test database");
+        db.connection()
+            .execute_unprepared(
+                "ALTER TABLE tracker_write_keys RENAME TO tracker_write_keys_hidden",
+            )
+            .await
+            .expect("the table is hidden");
+        let worker = TrackerWorker::new(
+            db.connection().clone(),
+            Arc::new(settings()),
+            Http::new().expect("http"),
+            Duration::from_secs(3600),
+        );
+        let ((), logged) = CapturedLog::during_call(async {
+            worker.shared.recover_pending_creates().await;
+        })
+        .await;
+        assert!(worker.queue().is_empty());
+        assert!(
+            logged.contains("could not read its pending creates"),
+            "{logged}"
+        );
+        worker.shared.recover_pending_creates().await;
+        assert!(
+            worker.queue().is_empty(),
+            "a repeated unreadable read still queues nothing"
+        );
     }
 
     #[tokio::test]

@@ -146,7 +146,7 @@ After 20 wrong authenticator codes for one User in 24 hours, the server checks n
 
 The other sessions, wrong recovery codes, and sign-in steps do not share a limit with the sign-in password.
 
-A `FLAKERADAR_TRUSTED_PROXIES` value controls which client address these limits and the Audit log see. The server reads the `X-Forwarded-For` header only when the TCP peer is an IP address or CIDR in `FLAKERADAR_TRUSTED_PROXIES`. It reads the header from right to left, skips entries in `FLAKERADAR_TRUSTED_PROXIES`, and uses the first other address. When an entry does not parse, the scan stops and the server keeps the peer address. The server does not read the `Forwarded` header.
+A `FLAKERADAR_TRUSTED_PROXIES` value controls which client address these limits and the Audit log see. The server reads the `X-Forwarded-For` header only when the TCP peer is an IP address or CIDR in `FLAKERADAR_TRUSTED_PROXIES`. It reads the header from right to left, skips entries in `FLAKERADAR_TRUSTED_PROXIES`, and uses the first other address. When a header line cannot be read or an entry does not parse, the scan stops and the server keeps the peer address. The server does not read the `Forwarded` header.
 
 ## Two-factor authentication
 

@@ -30,9 +30,16 @@ issue in the repo of that test or job. For a test, the issue contains:
 
 FlakeRadar opens one issue for each test or job, with the Tracker's issue label.
 It opens issues after it processes a report, never while it accepts an upload.
-When GitHub returns a rate-limit error, FlakeRadar stops that batch. GitHub
-accepts issue titles up to 256 characters, and FlakeRadar shortens a longer
-title to 256.
+When GitHub returns a rate-limit error, FlakeRadar stops that batch. A stop or
+loss of leadership ends the batch after the call that is in flight. FlakeRadar
+keeps a pending create row for each test or job the batch did not reach,
+including the Job candidates of a report whose Test filing stopped. A leader
+term that starts after the stop, for example after a restart, files them, for
+up to seven days. Fixed notes of a report whose filing stopped are not saved;
+the next report that touches that test or job posts them. Outcomes still
+waiting in the queue when the process exits are lost; the next report that
+touches the test or job files it. GitHub accepts issue titles
+up to 256 characters, and FlakeRadar shortens a longer title to 256.
 
 To turn off this feature, disable the Tracker or remove its credential on the
 [Trackers page](trackers.md). A failing enabled Tracker shows admins a banner and
@@ -198,6 +205,9 @@ as an issue that it filed itself:
 
 - The dashboard and the API show the link.
 - FlakeRadar files no duplicate.
+- A link added while a filing batch runs stops the create for that test or job.
+  A link added during the one Tracker call leaves the new issue open, and
+  FlakeRadar keeps the link you added.
 - The maintenance sync clears the link when the issue is closed.
 
 There is one difference. An [admin delete](api.md#delete-a-repo-or-a-project)

@@ -12,11 +12,12 @@
    Left out: the Group mapping save (it writes federated Users only), API
    tokens (they belong to no User and can administer).
 
-   A demote (update_user) locks its target row before load_user and holds it
-   to the commit (auth.rs update_user), whatever LockTarget says; disable_user
-   and delete_user read the target before any lock. With LockTarget = FALSE the
-   invariant holds for two transactions (LastAdmin.safety) and fails for three
-   (LastAdmin.finding-three-transactions, LastAdmin.finding-stale-target, whose
+   update_user, disable_user and delete_user lock their target row before
+   load_user and hold it to the commit; the conversion in federated.rs
+   sign_in_with_wait already holds the User row lock. LockTarget = FALSE is the
+   old code that read the target before the lock; when it is FALSE the
+   invariant holds for two transactions and fails for three
+   (LastAdmin.broken-three-transactions, LastAdmin.broken-stale-target, whose
    stale remover is a delete). A violating trace needs the snapshot of the
    stale remover to precede the moment the other admin becomes active, both
    inside one statement of the code; by reading, not proven. *)
@@ -26,7 +27,7 @@ CONSTANTS Users,      \* numbers, the lock order
           Txns,
           LockAdmins, \* FOR UPDATE in lock_active_admins
           Ops,        \* the changes a transaction may make
-          LockTarget  \* NOT in the code: lock the target before load_user
+          LockTarget  \* lock the target before load_user (the code)
 
 Nobody == 0
 
@@ -73,8 +74,9 @@ LockNext(t) ==
        /\ todo' = [todo EXCEPT ![t] = @ \ {u}]
   /\ UNCHANGED <<Facts, pc, target, op, seenOff>>
 
-\* load_user without a row lock, then guard_last_admin (delete and disable ask
-\* is_local_user; the link login refuses when the set holds nobody else)
+\* lock the target row when LockTarget is true, then guard_last_admin (delete
+\* and disable ask is_local_user; the link login refuses when the set holds
+\* nobody else); LockTarget = FALSE reads the target without its row lock
 Guard(t) ==
   /\ pc[t] = "locking" /\ todo[t] = {}
   /\ (LockTarget \/ op[t] = "demote") => rowLock[target[t]] \in {Nobody, t}

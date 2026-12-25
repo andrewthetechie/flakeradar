@@ -97,8 +97,9 @@ impl<T> BatchQueue<T> {
 
     /// The handle the consuming loop selects on when the queue is empty.
     ///
-    /// It is taken before the queue is read, so a batch pushed between the two
-    /// cannot be missed.
+    /// `push` calls `notify_one`, which stores one permit when nobody is
+    /// waiting. The next `notified().await` consumes that permit, so a batch
+    /// pushed between making this handle and awaiting it is not lost.
     pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.notify.notified()
     }

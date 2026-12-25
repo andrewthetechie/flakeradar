@@ -57,8 +57,8 @@ The TLA+ models check, for two or three concurrent requests:
 - No live session rests on an old password, a replaced two-factor secret or a
   removed identity, and a disabled User has no session. Turning two-factor
   authentication off keeps the sessions.
-- Two admin changes at the same time cannot remove the last active local
-  admin. Three can. See [known limits](#known-limits).
+- Two admin changes that disable, demote, delete or convert, and three that
+  disable, demote or delete, cannot remove the last active local admin.
 
 No model states that a revoked API token or a revoked access token is refused.
 In a model that property cannot fail, because it repeats the condition of the
@@ -111,7 +111,7 @@ library functions are public and do not check the value.
 | Percent decoding gives the exact bytes and refuses text that is not UTF-8 | Verus | `String::from_utf8` is assumed to follow its documentation |
 | A static file path with a backslash, a NUL byte or a `..` segment is refused | Verus | The byte form of the check, not the string operations |
 | For a request target that starts with `/`: if the check allows the decoded target, a browser stays on this site | Verus | Targets without tab or line break bytes, which HTTP parsing rejects. The browser behavior is a model |
-| The client address ignores the forwarded header from an untrusted peer | Verus | A model of the scan. The parsing of the header is not proven |
+| The client address ignores the forwarded header from an untrusted peer | Verus | A model of the parsed entry scan. Header parsing, UTF-8 checks and `forwarded_address` are not proven |
 | Truncated text is exactly as specified, and fits a limit that can hold the marker | Verus | A list of characters stands for `String` |
 | Page and limit arguments accept exactly their documented ranges, and the page offset cannot overflow | Kani | Every `i64` |
 | A hexadecimal digit converts exactly for `0` to `9`, `a` to `f` and `A` to `F` | Kani | Every byte |
@@ -131,6 +131,10 @@ The TLA+ models check:
   and the number of attempts has a limit.
 - A login link signs in once, and a withdrawn link does not sign in.
 - A provider login state is used once, and one person never owns two Users.
+- A link login whose identity another login inserted at the same time refuses
+  `identity_in_use` instead of answering a server error.
+- Two overlapping provider logins leave the User with the Repo Scope of the
+  latest logged-in groups.
 
 Kani proves that the TOTP check refuses every time before 1970, for one fixed
 secret and one code that is valid at time zero. Kani does not prove the accepted
@@ -141,17 +145,23 @@ password hashing or the identity provider exchange.
 
 The TLA+ model checks, for two servers and a few Reports:
 
-- With no faults, at most one server holds a claimed Report.
+- With no faults, at most one server holds a claimed Report. When only the
+  processor's lock connection dies, a second leader does not claim or process a
+  Report until the first processing transaction commits.
 - No Report is counted twice, and no accepted Report is lost, without manual
   retry or dismiss.
+- A manual retry or dismiss that overlaps another manual write leaves one
+  queued Report: the Report is not queued twice, its Run is not counted twice,
+  and a requeued Report is not deleted.
 - Each pending Report ends as processed or failed. This assumes that faults
   stop, that server calls return and that no other database session holds the
-  processor lock.
+  processor session lock or the processing transaction lock.
 
 A second model checks the in-memory queue of the Tracker task. Every batch is
 queued, held, finished or recorded as dropped. A full queue drops its oldest
 batch. No wake-up is lost, and a stopped task holds nothing that it has not
-started to file. Each batch ends as finished or dropped only if the server
+started to file. A stop during a batch hands the outcome back instead of
+counting it finished. Each batch ends as finished or dropped only if the server
 takes the processor lock again and the Tracker list becomes readable.
 
 ## Issue filing
@@ -167,6 +177,8 @@ The TLA+ model checks:
   closes, and the key stored first.
 - A state sync clears only a closed Issue, and filing does not overwrite a live
   link.
+- A link that a person adds during a batch stops the next create. A link added
+  during one create call leaves both Issues open, as accepted below.
 - Each Test gets a link if the forge answers. This needs one filer that keeps
   running, no closes, and later Reports that include each unlinked Test again.
 
@@ -184,17 +196,10 @@ accepts. Nothing here changes the product code.
 
 | Configuration | Effect |
 |---|---|
-| `ReportQueue.finding-two-processors` | If only the lock connection of the processor drops, two servers can hold Report claims at the same time |
-| `ReportQueue.finding-retry-race` | Retry requests that overlap on one failed JUnit Report can process it twice and count its Executions twice |
-| `ReportQueue.finding-dismiss-race` | A dismiss that overlaps a retry can delete the Report that the retry queued |
-| `Filing.finding-batch-window` | A link that a person adds while a batch files can leave an extra open Issue ([ADR 0008](adr/0008-issue-links-from-other-filers.md)) |
 | `Filing.finding-two-leaders`, `-keyed`, `-without-loss` | Two processors can file the same Test twice, with or without an idempotency key |
 | `Filing.finding-filer-stalls` | A Test that the filer did not reach stays without an Issue until a later Report includes it |
-| `BatchQueue.finding-stop-mid-batch` | A server stop during filing leaves the rest of the batch unfiled |
 | `BatchQueue.finding-standby-never-leads` | Batches that a standby server holds wait until it takes the processor lock |
 | `BatchQueue.finding-registry-unreadable` | While the Tracker list cannot be read, batches wait |
-| `ProviderLogin.finding-link-race-error` | A login through a link can answer a server error when the same identity signs in for the first time at that moment. A retry works |
-| `LastAdmin.finding-stale-target`, `finding-three-transactions` | An unlikely overlap of three admin changes can leave no active local admin. `flakeradar admin create` on the server makes a new one |
 | `Filing.window-crash` | A crash or a lost response after the forge creates an Issue gives a duplicate on a Tracker without idempotency keys |
 | `Filing.window-human-link` | A link that a person adds during one create call leaves both Issues open |
 | `Digest.finding-empty-digest` | A slot with an empty digest stays claimed and sends nothing. The code intends this |

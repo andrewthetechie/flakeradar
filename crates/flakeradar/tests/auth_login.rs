@@ -25,14 +25,16 @@ use flakeradar::app::{AppState, build_app};
 use flakeradar::login_guard::Key;
 use flakeradar::routes::account::{CodeBody, CurrentPasswordBody, PasswordBody};
 use flakeradar::routes::login::{LoginBody, SecondStepBody};
+use flakeradar::server::Server;
 use flakeradar::settings::Settings;
 use flakeradar_core::account::{LoginOut, MeOut};
 use flakeradar_core::auth::{AccessLevel, Caller, UserOut};
 use flakeradar_db::auth::{self as db_auth, NewUser};
 use flakeradar_db::clock::Clock;
-use flakeradar_test_support::{CapturedLog, Reply, TestDb, send, settings};
+use flakeradar_test_support::{CapturedLog, FIXTURE_INSTANT, Reply, TestDb, send, settings};
 use sea_orm::{ConnectionTrait as _, TransactionTrait as _};
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use totp_rs::{Builder, Secret};
 
 const PASSWORD: &str = "correct-horse-1!";
@@ -859,6 +861,164 @@ async fn a_forwarded_address_with_a_port_is_the_client() {
         let found = format!("audit_events WHERE action = 'login' AND ip = '{seen}'");
         assert_eq!(site.count(&found).await, 1, "{forwarded}");
     }
+}
+
+/// A real server on a loopback socket, stopped when dropped.
+struct RawServer {
+    address: SocketAddr,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    serving: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl RawServer {
+    async fn start(db: &TestDb) -> Self {
+        let server = Server::start(settings(&[
+            ("FLAKERADAR_DATABASE_URL", db.url()),
+            ("FLAKERADAR_HOST", "127.0.0.1"),
+            ("FLAKERADAR_PORT", "0"),
+            ("FLAKERADAR_TRUSTED_PROXIES", "127.0.0.1"),
+        ]))
+        .await
+        .expect("the real server starts on the loopback port");
+        let address = server.local_addr();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let serving = tokio::spawn(server.serve(async move {
+            let _ = stopped.await;
+        }));
+        Self {
+            address,
+            stop: Some(stop),
+            serving,
+        }
+    }
+
+    async fn login_with_forwarded(&self, lines: &[&[u8]]) -> (u16, String) {
+        let body = r#"{"username":"ada","password":"wrong-password-1!"}"#;
+        let mut request = Vec::new();
+        request.extend_from_slice(b"POST /api/auth/login HTTP/1.1\r\n");
+        request.extend_from_slice(format!("Host: {}\r\n", self.address).as_bytes());
+        request.extend_from_slice(b"Content-Type: application/json\r\n");
+        request.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+        request.extend_from_slice(b"Connection: close\r\n");
+        for line in lines {
+            request.extend_from_slice(b"X-Forwarded-For: ");
+            request.extend_from_slice(line);
+            request.extend_from_slice(b"\r\n");
+        }
+        request.extend_from_slice(b"\r\n");
+        request.extend_from_slice(body.as_bytes());
+
+        let mut stream = tokio::net::TcpStream::connect(self.address)
+            .await
+            .expect("the loopback socket connects");
+        stream
+            .write_all(&request)
+            .await
+            .expect("the raw request writes");
+        let mut response = Vec::new();
+        stream
+            .read_to_end(&mut response)
+            .await
+            .expect("the response reads");
+        let text = String::from_utf8_lossy(&response).into_owned();
+        let status = text
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, text)
+    }
+
+    async fn stop(mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        self.serving
+            .await
+            .expect("the serving task ends")
+            .expect("the server stops cleanly");
+    }
+}
+
+async fn newest_login_ip(db: &TestDb, after_id: i64) -> Option<String> {
+    let row = db
+        .connection()
+        .query_one_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "SELECT ip FROM audit_events \
+              WHERE id > $1 AND action = 'login' \
+              ORDER BY id DESC LIMIT 1",
+            [sea_orm::Value::from(after_id)],
+        ))
+        .await
+        .expect("the newest login Audit entry reads");
+    row.and_then(|row| row.try_get::<Option<String>>("", "ip").expect("an ip"))
+}
+
+async fn newest_audit_id(db: &TestDb) -> i64 {
+    let row = db
+        .connection()
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT COALESCE(MAX(id), 0)::bigint AS id FROM audit_events".to_owned(),
+        ))
+        .await
+        .expect("the Audit log's largest id reads")
+        .expect("one aggregate row");
+    row.try_get::<i64>("", "id").expect("an id")
+}
+
+/// A non-UTF-8 forwarded header does not let an earlier line become the client
+/// address. An unreadable line stops the scan and the peer address remains.
+#[tokio::test]
+async fn a_non_utf8_forwarded_value_keeps_the_peer_address() {
+    let db = TestDb::new().await.expect("a test database");
+    db_auth::create_user(
+        db.connection(),
+        &NewUser {
+            username: "ada".to_owned(),
+            password: PASSWORD.to_owned(),
+            access_level: AccessLevel::Read,
+            all_repos: true,
+            repos: Vec::new(),
+            must_change_password: false,
+            created_by: "test".to_owned(),
+        },
+        &Caller::cli(),
+        None,
+        FIXTURE_INSTANT.fixed_offset(),
+    )
+    .await
+    .expect("the test User is created");
+    let server = RawServer::start(&db).await;
+
+    let fake = b"198.51.100.7" as &[u8];
+    let real = b"203.0.113.9" as &[u8];
+    let cases: [(&str, Vec<&[u8]>, &str); 3] = [
+        ("case 1", vec![fake, b"\xFF, 203.0.113.9"], "127.0.0.1"),
+        (
+            "case 2",
+            vec![b"198.51.100.7, \xFF, 203.0.113.9"],
+            "127.0.0.1",
+        ),
+        ("case 3", vec![fake, b"\xFF", real], "203.0.113.9"),
+    ];
+    let mut observed = Vec::new();
+    for (name, lines, expected) in cases {
+        let before = newest_audit_id(&db).await;
+        let (status, response) = server.login_with_forwarded(&lines).await;
+        let ip = newest_login_ip(&db, before).await;
+        assert_eq!(status, 401, "{name}: {response}");
+        assert_eq!(
+            ip.as_deref(),
+            Some(expected),
+            "{name}: the Audit login ip must be {expected}"
+        );
+        observed.push((name, ip));
+    }
+    server.stop().await;
+    assert_eq!(observed.len(), 3);
 }
 
 #[tokio::test]

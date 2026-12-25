@@ -12,13 +12,13 @@
 use flakeradar_core::auth::{AccessLevel, Caller, Scope};
 use flakeradar_core::federated::{Groups, VerifiedIdentity};
 use flakeradar_core::group_mapping::MappingRule;
-use flakeradar_db::auth::{AuthError, UserPatch};
+use flakeradar_db::auth::{self as db_auth, AuthError, UserPatch};
 use flakeradar_db::federated::{self, SignInFacts, SignInOutcome, SignInRefusal};
 use flakeradar_db::group_mapping::{preview_rules, replace_rules};
 use flakeradar_db::link;
 use flakeradar_db::{DbSettings, connect_session};
 use flakeradar_test_support::{CapturedLog, FIXTURE_INSTANT, TestDb, wait_until};
-use sea_orm::{ConnectionTrait, DatabaseConnection, Statement, TransactionTrait};
+use sea_orm::{ConnectionTrait, DatabaseConnection, Statement, TransactionTrait, Value};
 
 fn rule(group: &str, level: AccessLevel, all: bool, repos: &[&str]) -> MappingRule {
     let scope = if all {
@@ -2036,5 +2036,377 @@ async fn a_change_at_login_keeps_sessions_and_grants() {
         )
         .await,
         1
+    );
+}
+
+/// A one-connection session whose `application_name` is `name`.
+async fn session_named(db: &TestDb, name: &str) -> DatabaseConnection {
+    let session = connect_session(db.url(), DbSettings::default())
+        .await
+        .expect("a session opens");
+    session
+        .query_one_raw(Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "SELECT set_config('application_name', $1, false) AS name",
+            [Value::from(name)],
+        ))
+        .await
+        .expect("the application name sets")
+        .expect("set_config answers a row");
+    session
+}
+
+/// Takes session advisory lock `key` on a connection of its own.
+async fn hold_advisory(db: &TestDb, key: i64) -> DatabaseConnection {
+    let session = connect_session(db.url(), DbSettings::default())
+        .await
+        .expect("a holder session opens");
+    session
+        .execute_raw(Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "SELECT pg_advisory_lock($1)",
+            [Value::from(key)],
+        ))
+        .await
+        .expect("the holder takes the advisory lock");
+    session
+}
+
+/// Releases `key` and closes the holder session.
+async fn release_advisory(session: DatabaseConnection, key: i64) {
+    session
+        .query_one_raw(Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "SELECT pg_advisory_unlock($1) AS released",
+            [Value::from(key)],
+        ))
+        .await
+        .expect("the holder releases the advisory lock")
+        .expect("pg_advisory_unlock answers a row");
+    session.close().await.expect("the holder session closes");
+}
+
+/// Waits until the session named `app` waits on advisory lock `key`.
+async fn wait_named_advisory(db: &TestDb, app: &str, key: i64) {
+    let connection = db.connection().clone();
+    let app = app.to_owned();
+    wait_until(
+        "the named session waits on the staged advisory lock",
+        || {
+            let connection = connection.clone();
+            let app = app.clone();
+            async move {
+                let row = connection
+                    .query_one_raw(Statement::from_sql_and_values(
+                        sea_orm::DbBackend::Postgres,
+                        "SELECT count(*)::bigint AS n \
+                       FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid \
+                      WHERE a.datname = current_database() \
+                        AND a.application_name = $1 \
+                        AND a.wait_event_type = 'Lock' \
+                        AND l.locktype = 'advisory' AND NOT l.granted \
+                        AND l.classid = 0 AND l.objid::bigint = $2 AND l.objsubid = 1",
+                        [Value::from(app), Value::from(key)],
+                    ))
+                    .await
+                    .expect("the lock wait query runs")
+                    .expect("the lock wait query answers");
+                row.try_get::<i64>("", "n").expect("a count") > 0
+            }
+        },
+    )
+    .await;
+}
+
+/// Stages two overlapping logins of one User: the login with `group-y`
+/// (granting `acme/y`) commits first while the login with `group-x` (granting
+/// `acme/x`) waits on the User row. The second login is the latest answer.
+const STALE_REPO_RACE_KEY: i64 = 726_320_011;
+
+async fn stale_repo_race(db: &TestDb, now: chrono::DateTime<chrono::FixedOffset>) -> (i64, String) {
+    seed_rules(
+        db,
+        &[
+            rule("group-x", AccessLevel::Write, false, &["acme/x"]),
+            rule("group-y", AccessLevel::Write, false, &["acme/y"]),
+        ],
+        now,
+    )
+    .await;
+
+    let first = federated::sign_in(
+        db.connection(),
+        &identity("sub-a", Some("ada"), known(&["group-x"])),
+        None,
+        facts(),
+        now,
+    )
+    .await
+    .expect("the first login runs");
+    let user_id = match first {
+        SignInOutcome::SignedIn { user_id, .. } => user_id,
+        other => panic!("the first login must succeed, got {other:?}"),
+    };
+
+    db.connection()
+        .execute_unprepared(&format!(
+            "CREATE FUNCTION pause_login_a() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               IF current_setting('application_name', true) = 'login-a' \
+                  AND NEW.action = 'login' THEN \
+                 PERFORM pg_advisory_xact_lock({STALE_REPO_RACE_KEY}); \
+               END IF; \
+               RETURN NEW; \
+             END $$; \
+             CREATE TRIGGER pause_login_a BEFORE INSERT ON audit_events \
+             FOR EACH ROW EXECUTE FUNCTION pause_login_a()"
+        ))
+        .await
+        .expect("the login pause trigger installs");
+    let holder = hold_advisory(db, STALE_REPO_RACE_KEY).await;
+
+    let paused_session = session_named(db, "login-a").await;
+    let login_a = tokio::spawn(async move {
+        federated::sign_in(
+            &paused_session,
+            &identity("sub-a", None, known(&["group-y"])),
+            None,
+            facts(),
+            now,
+        )
+        .await
+    });
+    wait_named_advisory(db, "login-a", STALE_REPO_RACE_KEY).await;
+
+    let waiting_session = session_named(db, "login-b").await;
+    let login_b = tokio::spawn(async move {
+        federated::sign_in(
+            &waiting_session,
+            &identity("sub-a", None, known(&["group-x"])),
+            None,
+            facts(),
+            now,
+        )
+        .await
+    });
+    wait_for_lock_wait(db, "FOR UPDATE OF u").await;
+
+    release_advisory(holder, STALE_REPO_RACE_KEY).await;
+    let outcome_a = login_a
+        .await
+        .expect("login A finishes")
+        .expect("login A has no database error");
+    assert!(
+        matches!(outcome_a, SignInOutcome::SignedIn { user_id: id, .. } if id == user_id),
+        "login A signed in: {outcome_a:?}"
+    );
+    let outcome_b = login_b
+        .await
+        .expect("login B finishes")
+        .expect("login B has no database error");
+    let secret_b = match outcome_b {
+        SignInOutcome::SignedIn {
+            user_id: id,
+            secret,
+        } if id == user_id => secret,
+        other => panic!("login B signed in the same User, got {other:?}"),
+    };
+    (user_id, secret_b)
+}
+
+/// Two overlapping provider logins apply the latest login's mapped Repo.
+#[tokio::test]
+async fn overlapping_provider_logins_apply_the_latest_mapped_repos() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let (user_id, secret_b) = stale_repo_race(&db, now).await;
+
+    let (level, all, repos, groups) = access_and_repos(&db, user_id).await;
+    assert_eq!(
+        (level.as_str(), all),
+        ("write", false),
+        "the latest rule sets write access"
+    );
+    assert_eq!(
+        repos,
+        vec!["acme/x".to_owned()],
+        "the latest login's mapped Repo replaces the stale one"
+    );
+    assert_eq!(
+        groups,
+        Some(serde_json::json!(["group-x"])),
+        "the stored groups are the latest login's answer"
+    );
+
+    let resolved =
+        db_auth::resolve_session(db.connection(), &secret_b, now, chrono::Duration::days(30))
+            .await
+            .expect("the session resolves")
+            .expect("login B's session is live");
+    assert_eq!(resolved.access, AccessLevel::Write);
+    assert_eq!(
+        resolved.user.repos,
+        vec!["acme/x".to_owned()],
+        "login B's session can write only the Repo its groups grant"
+    );
+    assert!(
+        matches!(&resolved.scope, Scope::Repos(scope) if scope.contains("acme/x") && !scope.contains("acme/y")),
+        "the resolved Scope names the mapped Repo: {:?}",
+        resolved.scope
+    );
+}
+
+/// A provider group removal clears a Repo that an overlapping login left stale.
+#[tokio::test]
+async fn removing_the_provider_group_clears_the_previous_mapped_repo() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let (user_id, _) = stale_repo_race(&db, now).await;
+    let (_, _, repos, _) = access_and_repos(&db, user_id).await;
+    assert_eq!(
+        repos,
+        vec!["acme/x".to_owned()],
+        "the overlapping login applied the latest Repo before the removal"
+    );
+
+    let outcome = federated::sign_in(
+        db.connection(),
+        &identity("sub-a", None, known(&[])),
+        None,
+        facts(),
+        now,
+    )
+    .await
+    .expect("the login runs");
+    assert_eq!(
+        outcome,
+        SignInOutcome::Refused(SignInRefusal::NoGroupMatch),
+        "no rule matches the empty group list"
+    );
+    let (level, all, repos, groups) = access_and_repos(&db, user_id).await;
+    assert_eq!(
+        (level.as_str(), all),
+        ("read", false),
+        "the placeholder access is stored"
+    );
+    assert!(repos.is_empty(), "the previous Repo is cleared");
+    assert_eq!(groups, Some(serde_json::json!([])));
+}
+
+/// A link login that races a first login of the same identity refuses
+/// `identity_in_use` and leaves the link, target and first login unchanged.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the scenario stages the race and checks the rolled-back link, target and identity"
+)]
+async fn a_link_login_that_races_a_first_login_refuses_identity_in_use() {
+    const KEY: i64 = 726_320_012;
+
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    seed_rules(&db, &[rule("team", AccessLevel::Read, true, &[])], now).await;
+    let target = insert_user(&db, "linked-user", true, "read", true, &[], None).await;
+    let link_id = make_link(&db, target, "c-link-secret", now).await;
+
+    db.connection()
+        .execute_unprepared(&format!(
+            "CREATE FUNCTION pause_link_identity() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               IF current_setting('application_name', true) = 'link-login' THEN \
+                 PERFORM pg_advisory_xact_lock({KEY}); \
+               END IF; \
+               RETURN NEW; \
+             END $$; \
+             CREATE TRIGGER pause_link_identity BEFORE INSERT ON user_identities \
+             FOR EACH ROW EXECUTE FUNCTION pause_link_identity()"
+        ))
+        .await
+        .expect("the identity pause trigger installs");
+    let holder = hold_advisory(&db, KEY).await;
+
+    let link_db = session_named(&db, "link-login").await;
+    let link_login = tokio::spawn(async move {
+        federated::sign_in(
+            &link_db,
+            &identity("shared-sub", Some("linked-claim"), known(&["team"])),
+            Some(link_id),
+            facts(),
+            now,
+        )
+        .await
+    });
+    wait_named_advisory(&db, "link-login", KEY).await;
+
+    let first_login = federated::sign_in(
+        db.connection(),
+        &identity("shared-sub", Some("newcomer"), known(&["team"])),
+        None,
+        facts(),
+        now,
+    )
+    .await
+    .expect("the first login runs");
+    let first_user = match first_login {
+        SignInOutcome::SignedIn { user_id, .. } => user_id,
+        other => panic!("the first login must succeed, got {other:?}"),
+    };
+
+    release_advisory(holder, KEY).await;
+    let answer = link_login.await.expect("the link login task finishes");
+    match answer {
+        Ok(SignInOutcome::Refused(SignInRefusal::IdentityInUse)) => {}
+        other => panic!("the link login refuses identity_in_use, got {other:?}"),
+    }
+
+    assert_eq!(
+        count(
+            &db,
+            &format!("users WHERE id = {target} AND password_hash IS NOT NULL")
+        )
+        .await,
+        1,
+        "the failed link login left the target local"
+    );
+    assert_eq!(
+        access_and_repos(&db, target).await.3,
+        None,
+        "the failed link login left no identity on the target"
+    );
+    assert!(
+        link::preview(db.connection(), "c-link-secret", now)
+            .await
+            .expect("the link previews")
+            .is_some(),
+        "the failed link login left the link usable"
+    );
+    let owner = scalar(
+        &db,
+        "SELECT user_id AS value FROM user_identities \
+          WHERE issuer = 'https://issuer.example' AND subject = 'shared-sub'",
+    )
+    .await;
+    assert_eq!(owner, first_user, "the identity belongs to the first login");
+    assert_eq!(
+        count(
+            &db,
+            "audit_events WHERE action = 'login' AND outcome = 'denied' \
+             AND detail->>'reason' = 'identity_in_use'"
+        )
+        .await,
+        1,
+        "the refusal is audited as identity_in_use"
+    );
+    assert_eq!(
+        count(
+            &db,
+            &format!(
+                "audit_events WHERE action IN ('link.use', 'user.convert') \
+                 AND target = '{target}'"
+            )
+        )
+        .await,
+        0,
+        "the rolled-back link login wrote no success audit entry"
     );
 }

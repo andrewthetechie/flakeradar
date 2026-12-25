@@ -32,7 +32,7 @@ use crate::entities::{reports, test_executions, test_runs};
 use crate::error::DbError;
 use crate::oauth;
 use crate::processing::{ProcessingSettings, rescore};
-use crate::sql::{bigint_array, get, rows};
+use crate::sql::{bigint_array, get, required_one, rows};
 
 /// The largest retention window a setting may ask for, in days.
 ///
@@ -539,6 +539,11 @@ async fn drop_silent_tier_changes(
 /// cannot roll back the rows already deleted. Running out of budget is a normal
 /// return: the caller sees no error and the next interval picks up the rest.
 ///
+/// Each round takes [`crate::PROCESSING_LOCK_KEY`] before it changes rows, so a
+/// round and a Report-processing transaction never commit scoring work at the
+/// same time. A round that finds the lock taken ends the run and leaves the
+/// rest for the next interval.
+///
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails, after rolling that
@@ -553,8 +558,21 @@ pub async fn run_prune(
     let batch = batch_limit(retention.batch);
     let deadline = monotonic.now() + retention.time_budget_seconds;
     let mut totals = PruneResult::default();
+    let mut deferred = false;
     loop {
         let transaction = db.begin().await?;
+        let locked = required_one(
+            &transaction,
+            "SELECT pg_try_advisory_xact_lock($1) AS locked",
+            vec![Value::from(crate::PROCESSING_LOCK_KEY)],
+            "processing lock",
+        )
+        .await?;
+        if !get::<bool>(&locked, "locked")? {
+            transaction.rollback().await?;
+            deferred = true;
+            break;
+        }
         let round = match prune(&transaction, processing.clock.now(), retention, processing).await {
             Ok(round) => round,
             Err(error) => {
@@ -576,6 +594,13 @@ pub async fn run_prune(
             );
             break;
         }
+    }
+    if deferred {
+        info!(
+            name: "retention.prune.deferred",
+            "Retention prune deferred because a processing transaction holds the lock",
+        );
+        return Ok(totals);
     }
     let reports = totals.reports;
     let failed_reports = totals.failed_reports;

@@ -11,20 +11,24 @@
     reason = "a test fails loudly when report intake misbehaves"
 )]
 
+use std::sync::Arc;
+
 use flakeradar_core::tracker::ForgeKind;
 use flakeradar_core::{dto::PipelineReportIn, dto::pipeline_body, model::ReportStatus};
-use flakeradar_db::entities::{projects, reports, repos};
+use flakeradar_db::entities::{projects, reports, repos, test_executions, test_runs};
+use flakeradar_db::processing::{ProcessingSettings, process_next};
 use flakeradar_db::trackers::RepoForge;
 use flakeradar_db::{
-    DbError, DismissAnswer, NewJunitReport, NewPipelineReport, RetryAnswer, accept_junit_report,
-    accept_pipeline_report, complete_report, dismiss_failed_report, fail_report,
-    find_junit_duplicate, get_or_create_project, requeue_report, reset_for_retry,
-    retry_failed_report, stored_ci_run_attempt, stored_junit_body, stored_pipeline_report,
+    DbError, DbSettings, DismissAnswer, NewJunitReport, NewPipelineReport, RetryAnswer,
+    accept_junit_report, accept_pipeline_report, complete_report, connect_session,
+    dismiss_failed_report, fail_report, find_junit_duplicate, get_or_create_project,
+    requeue_report, reset_for_retry, retry_failed_report, stored_ci_run_attempt, stored_junit_body,
+    stored_pipeline_report,
 };
-use flakeradar_test_support::{TestDb, make_junit, make_report};
+use flakeradar_test_support::{FixedClock, TestDb, make_junit, make_report, wait_until};
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
 use sea_orm::{
-    ActiveModelTrait, ConnectionTrait, DbBackend, EntityTrait, IntoActiveModel,
+    ActiveModelTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, IntoActiveModel,
     PaginatorTrait as _, Statement, TransactionTrait as _, Value,
 };
 
@@ -845,6 +849,381 @@ async fn a_report_body_round_trips_through_the_binary_column() {
     assert_eq!(counted, 1);
 }
 
+/// The processor settings on a stopped clock at [`at`].
+fn processing() -> ProcessingSettings {
+    ProcessingSettings {
+        clock: Arc::new(FixedClock::new(at().fixed_offset())),
+        ..ProcessingSettings::default()
+    }
+}
+
+/// A one-connection session with `application_name` set.
+async fn session_named(db: &TestDb, name: &str) -> DatabaseConnection {
+    let session = connect_session(db.url(), DbSettings::default())
+        .await
+        .expect("a session opens");
+    session
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT set_config('application_name', $1, false) AS name",
+            [Value::from(name)],
+        ))
+        .await
+        .expect("the application name sets")
+        .expect("set_config answers a row");
+    session
+}
+
+/// Takes session advisory lock `key` on a session of its own.
+async fn hold_advisory(db: &TestDb, key: i64) -> DatabaseConnection {
+    let session = connect_session(db.url(), DbSettings::default())
+        .await
+        .expect("the holder session opens");
+    session
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT pg_advisory_lock($1)",
+            [Value::from(key)],
+        ))
+        .await
+        .expect("the holder takes the advisory lock");
+    session
+}
+
+/// Releases advisory lock `key` and closes the session that held it.
+async fn release_advisory(session: DatabaseConnection, key: i64) {
+    session
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT pg_advisory_unlock($1) AS released",
+            [Value::from(key)],
+        ))
+        .await
+        .expect("the holder releases the advisory lock")
+        .expect("pg_advisory_unlock answers a row");
+    session.close().await.expect("the holder session closes");
+}
+
+/// Whether the named session waits for an advisory lock `key`.
+async fn waits_on_advisory(db: &TestDb, app: &str, key: i64) -> bool {
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT count(*)::bigint AS n \
+               FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid \
+              WHERE a.datname = current_database() \
+                AND a.application_name = $1 \
+                AND a.wait_event_type = 'Lock' \
+                AND l.locktype = 'advisory' AND NOT l.granted \
+                AND l.classid = 0 AND l.objid::bigint = $2 AND l.objsubid = 1",
+            [Value::from(app), Value::from(key)],
+        ))
+        .await
+        .expect("the advisory wait query runs")
+        .expect("the advisory wait query answers");
+    row.try_get::<i64>("", "n").expect("a count") > 0
+}
+
+/// Whether the named session waits for a row lock held by another transaction.
+async fn waits_on_row_lock(db: &TestDb, app: &str) -> bool {
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT count(*)::bigint AS n \
+               FROM pg_stat_activity \
+              WHERE datname = current_database() \
+                AND application_name = $1 \
+                AND wait_event_type = 'Lock' AND wait_event = 'transactionid'",
+            [Value::from(app)],
+        ))
+        .await
+        .expect("the row wait query runs")
+        .expect("the row wait query answers");
+    row.try_get::<i64>("", "n").expect("a count") > 0
+}
+
+/// Two overlapping retries leave one Report queued once and processed once.
+#[tokio::test]
+async fn two_overlapping_retries_queue_a_failed_report_once() {
+    const KEY: i64 = 726_310_001;
+    let db = TestDb::new().await.expect("a migrated test database");
+    let project = project(&db).await;
+    let mut stored = seed(&db, with_project(&project, identity())).await;
+    mark_failed(&db, &mut stored).await;
+    let report_id = i64::from(stored.id);
+
+    // The first retry pauses after its load and while it holds the Report row,
+    // until the test releases the advisory lock its update waits on.
+    db.connection()
+        .execute_unprepared(
+            "CREATE FUNCTION test_pause_retry() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               IF current_setting('application_name', true) = 'retry-one' THEN \
+                 PERFORM pg_advisory_xact_lock(726310001); \
+               END IF; \
+               RETURN NULL; \
+             END $$; \
+             CREATE TRIGGER test_pause_retry BEFORE UPDATE ON reports \
+             FOR EACH STATEMENT EXECUTE FUNCTION test_pause_retry()",
+        )
+        .await
+        .expect("the pause trigger creates");
+    let holder = hold_advisory(&db, KEY).await;
+
+    let retry_one_db = session_named(&db, "retry-one").await;
+    let retry_one = tokio::spawn(async move {
+        retry_failed_report(
+            &retry_one_db,
+            &flakeradar_core::auth::Scope::all(),
+            &flakeradar_core::auth::Caller::cli(),
+            None,
+            report_id,
+            at(),
+        )
+        .await
+    });
+    wait_until("the first retry waits on its trigger", || async {
+        waits_on_advisory(&db, "retry-one", KEY).await
+    })
+    .await;
+
+    let retry_two_db = session_named(&db, "retry-two").await;
+    let retry_two = tokio::spawn(async move {
+        retry_failed_report(
+            &retry_two_db,
+            &flakeradar_core::auth::Scope::all(),
+            &flakeradar_core::auth::Caller::cli(),
+            None,
+            report_id,
+            at(),
+        )
+        .await
+    });
+    wait_until("the second retry waits for the Report row", || async {
+        retry_two.is_finished() || waits_on_row_lock(&db, "retry-two").await
+    })
+    .await;
+    assert!(
+        !retry_two.is_finished() && waits_on_row_lock(&db, "retry-two").await,
+        "the second retry must wait for the Report row while the first holds it"
+    );
+
+    release_advisory(holder, KEY).await;
+    let first = retry_one
+        .await
+        .expect("the first retry finishes")
+        .expect("the first retry runs");
+    assert!(matches!(first, RetryAnswer::Retried(_)), "{first:?}");
+    let second = retry_two
+        .await
+        .expect("the second retry finishes")
+        .expect("the second retry runs");
+    assert!(matches!(second, RetryAnswer::NotFailed), "{second:?}");
+    assert_eq!(
+        report_status(&db, stored.id).await.as_deref(),
+        Some(ReportStatus::Pending.as_str())
+    );
+
+    // The queued Report is processed once, with one Run and its two Executions.
+    let outcome = process_next(db.connection(), &processing())
+        .await
+        .expect("the processor runs")
+        .expect("a pending Report is claimed");
+    assert_eq!(outcome.status, ReportStatus::Processed);
+    assert_eq!(
+        test_runs::Entity::find()
+            .all(db.connection())
+            .await
+            .expect("the Runs read")
+            .len(),
+        1,
+        "the Report became one Run"
+    );
+    assert_eq!(
+        test_executions::Entity::find()
+            .all(db.connection())
+            .await
+            .expect("the Executions read")
+            .len(),
+        2,
+        "the Report's Executions were stored once each"
+    );
+}
+
+/// A dismiss that overlaps a retry refuses the Report the retry requeued.
+#[tokio::test]
+async fn a_dismiss_overlapping_a_retry_refuses_the_requeued_report() {
+    const RETRY_KEY: i64 = 726_310_002;
+    const DISMISS_KEY: i64 = 726_310_003;
+    let db = TestDb::new().await.expect("a migrated test database");
+    let project = project(&db).await;
+    let mut stored = seed(&db, with_project(&project, identity())).await;
+    mark_failed(&db, &mut stored).await;
+    let report_id = i64::from(stored.id);
+
+    db.connection()
+        .execute_unprepared(
+            "CREATE FUNCTION test_pause_retry() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               IF current_setting('application_name', true) = 'retry-one' THEN \
+                 PERFORM pg_advisory_xact_lock(726310002); \
+               END IF; \
+               RETURN NULL; \
+             END $$; \
+             CREATE TRIGGER test_pause_retry BEFORE UPDATE ON reports \
+             FOR EACH STATEMENT EXECUTE FUNCTION test_pause_retry(); \
+             CREATE FUNCTION test_pause_dismiss() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               IF current_setting('application_name', true) = 'dismiss-one' THEN \
+                 PERFORM pg_advisory_xact_lock(726310003); \
+               END IF; \
+               RETURN NULL; \
+             END $$; \
+             CREATE TRIGGER test_pause_dismiss BEFORE DELETE ON reports \
+             FOR EACH STATEMENT EXECUTE FUNCTION test_pause_dismiss()",
+        )
+        .await
+        .expect("the pause triggers create");
+    let retry_holder = hold_advisory(&db, RETRY_KEY).await;
+    let dismiss_holder = hold_advisory(&db, DISMISS_KEY).await;
+
+    let retry_db = session_named(&db, "retry-one").await;
+    let dismiss_db = session_named(&db, "dismiss-one").await;
+    let retry = tokio::spawn(async move {
+        retry_failed_report(
+            &retry_db,
+            &flakeradar_core::auth::Scope::all(),
+            &flakeradar_core::auth::Caller::cli(),
+            None,
+            report_id,
+            at(),
+        )
+        .await
+    });
+    wait_until("the retry waits on its trigger", || async {
+        waits_on_advisory(&db, "retry-one", RETRY_KEY).await
+    })
+    .await;
+    let dismiss = tokio::spawn(async move {
+        dismiss_failed_report(
+            &dismiss_db,
+            &flakeradar_core::auth::Scope::all(),
+            &flakeradar_core::auth::Caller::cli(),
+            None,
+            report_id,
+            at(),
+        )
+        .await
+    });
+    wait_until("the dismiss waits for the Report row", || async {
+        dismiss.is_finished()
+            || waits_on_row_lock(&db, "dismiss-one").await
+            || waits_on_advisory(&db, "dismiss-one", DISMISS_KEY).await
+    })
+    .await;
+    assert!(
+        !dismiss.is_finished() && waits_on_row_lock(&db, "dismiss-one").await,
+        "the dismiss must wait for the Report row while the retry holds it"
+    );
+
+    release_advisory(retry_holder, RETRY_KEY).await;
+    let retried = retry
+        .await
+        .expect("the retry finishes")
+        .expect("the retry runs");
+    assert!(matches!(retried, RetryAnswer::Retried(_)), "{retried:?}");
+    release_advisory(dismiss_holder, DISMISS_KEY).await;
+    let dismissed = dismiss
+        .await
+        .expect("the dismiss finishes")
+        .expect("the dismiss runs");
+    assert_eq!(dismissed, DismissAnswer::NotFailed);
+    assert_eq!(
+        report_status(&db, stored.id).await.as_deref(),
+        Some(ReportStatus::Pending.as_str()),
+        "the requeued Report is still queued"
+    );
+}
+
+/// The stored status of one Report.
+async fn report_status(db: &TestDb, id: i32) -> Option<String> {
+    reports::Entity::find_by_id(id)
+        .one(db.connection())
+        .await
+        .expect("the Report reads")
+        .map(|report| report.status)
+}
+
+/// A retry on a pending Report answers without waiting for its processing transaction.
+#[tokio::test]
+async fn a_retry_on_a_pending_report_does_not_wait_for_processing() {
+    const KEY: i64 = 726_310_004;
+    let db = TestDb::new().await.expect("a migrated test database");
+    let project = project(&db).await;
+    let stored = seed(&db, with_project(&project, identity())).await;
+    let report_id = i64::from(stored.id);
+
+    db.connection()
+        .execute_unprepared(
+            "CREATE FUNCTION test_pause_processing() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               IF current_setting('application_name', true) = 'proc-holds' THEN \
+                 PERFORM pg_advisory_xact_lock(726310004); \
+               END IF; \
+               RETURN NULL; \
+             END $$; \
+             CREATE TRIGGER test_pause_processing BEFORE INSERT ON test_runs \
+             FOR EACH STATEMENT EXECUTE FUNCTION test_pause_processing()",
+        )
+        .await
+        .expect("the pause trigger creates");
+    let holder = hold_advisory(&db, KEY).await;
+
+    let proc_db = session_named(&db, "proc-holds").await;
+    let proc = tokio::spawn(async move { process_next(&proc_db, &processing()).await });
+    wait_until("the processor holds the pending Report", || async {
+        waits_on_advisory(&db, "proc-holds", KEY).await
+    })
+    .await;
+
+    let retry_db = session_named(&db, "retry-pending").await;
+    let retry = tokio::spawn(async move {
+        retry_failed_report(
+            &retry_db,
+            &flakeradar_core::auth::Scope::all(),
+            &flakeradar_core::auth::Caller::cli(),
+            None,
+            report_id,
+            at(),
+        )
+        .await
+    });
+    wait_until("the retry answers or waits", || async {
+        retry.is_finished() || waits_on_row_lock(&db, "retry-pending").await
+    })
+    .await;
+    let waited = waits_on_row_lock(&db, "retry-pending").await;
+
+    release_advisory(holder, KEY).await;
+    let processed = proc
+        .await
+        .expect("the processor finishes")
+        .expect("the processor runs")
+        .expect("a pending Report is claimed");
+    assert_eq!(processed.status, ReportStatus::Processed);
+    let answer = retry
+        .await
+        .expect("the retry finishes")
+        .expect("the retry runs");
+    assert!(
+        !waited,
+        "the retry must answer without waiting for the processing transaction"
+    );
+    assert!(matches!(answer, RetryAnswer::NotFailed), "{answer:?}");
+}
+
 /// Leaves the Report as a failed processing run would, with a spent budget.
 async fn mark_failed(db: &TestDb, report: &mut reports::Model) {
     ReportStatus::Failed.as_str().clone_into(&mut report.status);
@@ -962,6 +1341,46 @@ async fn a_retry_and_a_dismiss_refuse_a_report_that_has_not_failed() {
         assert_eq!(dismissed, DismissAnswer::NotFound);
     }
     assert_eq!(report_ids(&db).await, vec![stored.id]);
+}
+
+#[tokio::test]
+async fn an_out_of_scope_report_that_has_not_failed_is_not_found() {
+    let db = TestDb::new().await.expect("a migrated test database");
+    let project = project(&db).await;
+    let stored = seed(&db, with_project(&project, identity())).await;
+    let scope =
+        flakeradar_core::auth::Scope::from_repos(["other/repo".to_owned()]).expect("a valid Scope");
+
+    let retried = retry_failed_report(
+        db.connection(),
+        &scope,
+        &flakeradar_core::auth::Caller::cli(),
+        None,
+        i64::from(stored.id),
+        at(),
+    )
+    .await
+    .expect("the retry query runs");
+    assert!(
+        matches!(retried, RetryAnswer::NotFound),
+        "an out-of-scope Report is not found even when it has not failed: {retried:?}"
+    );
+    let dismissed = dismiss_failed_report(
+        db.connection(),
+        &scope,
+        &flakeradar_core::auth::Caller::cli(),
+        None,
+        i64::from(stored.id),
+        at(),
+    )
+    .await
+    .expect("the dismiss query runs");
+    assert_eq!(dismissed, DismissAnswer::NotFound);
+    assert_eq!(
+        report_ids(&db).await,
+        vec![stored.id],
+        "the controls leave the Report in place"
+    );
 }
 
 #[tokio::test]

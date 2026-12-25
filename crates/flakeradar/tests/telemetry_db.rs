@@ -139,7 +139,7 @@ async fn a_claimed_report_opens_a_linked_trace_and_an_idle_poll_opens_none() {
     assert_eq!(updated.rows_affected(), 1);
 
     let (spans, outcome) = exported_spans_with::<ProcessOutcome>(async {
-        DatabaseProcessor
+        DatabaseProcessor::default()
             .process_next(db.connection().clone(), ProcessingSettings::default())
             .await
             .expect("the claim answers")
@@ -188,7 +188,7 @@ async fn a_claimed_report_opens_a_linked_trace_and_an_idle_poll_opens_none() {
     );
 
     let (spans, idle) = exported_spans_with(async {
-        DatabaseProcessor
+        DatabaseProcessor::default()
             .process_next(db.connection().clone(), ProcessingSettings::default())
             .await
             .expect("the claim answers")
@@ -221,7 +221,7 @@ async fn a_commit_failure_records_the_error_outcome_and_nothing_is_lost() {
         .await
         .expect("the deferred trigger is added");
     let (spans, answer) = exported_spans_with::<Result<Option<ProcessOutcome>, _>>(async {
-        DatabaseProcessor
+        DatabaseProcessor::default()
             .process_next(db.connection().clone(), ProcessingSettings::default())
             .await
     })
@@ -282,7 +282,7 @@ async fn report_names_are_read_only_when_the_processing_span_is_enabled() {
     let db = scope_probe_db().await;
     let off = Telemetry::off().dispatch(EnvFilter::new("info"), std::io::sink);
     let guard = tracing::dispatcher::set_default(&off);
-    let outcome = DatabaseProcessor
+    let outcome = DatabaseProcessor::default()
         .process_next(db.connection().clone(), ProcessingSettings::default())
         .await
         .expect("the claim answers")
@@ -299,7 +299,7 @@ async fn report_names_are_read_only_when_the_processing_span_is_enabled() {
     let db = scope_probe_db().await;
     let collector = Collector::start();
     let test = telemetry(&collector, &[]);
-    let outcome = DatabaseProcessor
+    let outcome = DatabaseProcessor::default()
         .process_next(db.connection().clone(), ProcessingSettings::default())
         .await
         .expect("the claim answers")
@@ -356,7 +356,7 @@ async fn a_pipeline_report_names_its_repo_without_a_project_on_the_processing_sp
         .await;
 
     let (spans, outcome) = exported_spans_with::<ProcessOutcome>(async {
-        DatabaseProcessor
+        DatabaseProcessor::default()
             .process_next(db.connection().clone(), ProcessingSettings::default())
             .await
             .expect("the claim answers")
@@ -399,7 +399,7 @@ async fn a_repo_that_vanished_before_the_scope_read_keeps_the_report_processing(
         .expect("the probe view hides the repo");
 
     let (spans, outcome) = exported_spans_with::<ProcessOutcome>(async {
-        DatabaseProcessor
+        DatabaseProcessor::default()
             .process_next(db.connection().clone(), ProcessingSettings::default())
             .await
             .expect("the claim answers")
@@ -440,7 +440,7 @@ async fn a_failed_scope_read_records_an_error_on_the_processing_span() {
         .expect("the failing view is installed");
 
     let (spans, answer) = exported_spans_with::<Result<Option<ProcessOutcome>, _>>(async {
-        DatabaseProcessor
+        DatabaseProcessor::default()
             .process_next(db.connection().clone(), ProcessingSettings::default())
             .await
     })
@@ -479,7 +479,8 @@ async fn a_cancelled_processing_records_the_aborted_outcome() {
     let collector = Collector::start();
     let test = telemetry(&collector, &[]);
     let handle = tokio::spawn(
-        DatabaseProcessor.process_next(db.connection().clone(), ProcessingSettings::default()),
+        DatabaseProcessor::default()
+            .process_next(db.connection().clone(), ProcessingSettings::default()),
     );
     wait_until("the processing scope query waits on the lock", || async {
         let row = db

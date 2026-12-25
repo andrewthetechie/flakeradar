@@ -21,11 +21,11 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use crate::support::{
-    CapturedLog, TOKEN, api, explain_job_execution, fail_link_stores, file_batch,
-    file_batch_logged, file_for, file_for_with_token, fixed_settings, flaky_job, flaky_job_in,
-    flaky_row, flaky_test, flaky_test_in, gh_settings, lines_with, link_of, link_table,
-    mount_comment, mount_create, mount_patch, note_batch, requested_calls, requested_paths,
-    stage_mid_request, stamp, stamp_link, unstopped,
+    CapturedLog, Link, TOKEN, api, captured_and_plain, explain_job_execution, fail_link_stores,
+    file_batch, file_batch_logged, file_for, file_for_with_token, fixed_settings, flaky_job,
+    flaky_job_in, flaky_row, flaky_test, flaky_test_in, gh_settings, lines_with, link_of,
+    link_table, mount_comment, mount_create, mount_patch, note_batch, requested_calls,
+    requested_paths, stage_mid_request, stamp, stamp_link, unstopped,
 };
 
 #[tokio::test]
@@ -512,53 +512,58 @@ async fn a_404_reopen_files_a_fresh_issue_for_a_job() {
 
 /// A rate-limited reopen ends the batch with nothing stored.
 async fn a_rate_limited_reopen_stops_the_batch(kind: EntityKind) {
-    let (db, id) = flaky_with_last_closed(kind, 10).await;
-    let server = MockServer::start().await;
-    mount_patch(
-        &server,
-        "acme/app",
-        12,
-        ResponseTemplate::new(429)
-            .insert_header("x-ratelimit-remaining", "0")
-            .set_body_json(json!({"message": "API rate limit exceeded"})),
-    )
-    .await;
-    mount_create(
-        &server,
-        ResponseTemplate::new(201).set_body_json(json!({"number": 40})),
+    let (_, logged) = captured_and_plain(
+        || async {
+            let (db, id) = flaky_with_last_closed(kind, 10).await;
+            let server = MockServer::start().await;
+            mount_patch(
+                &server,
+                "acme/app",
+                12,
+                ResponseTemplate::new(429)
+                    .insert_header("x-ratelimit-remaining", "0")
+                    .set_body_json(json!({"message": "API rate limit exceeded"})),
+            )
+            .await;
+            mount_create(
+                &server,
+                ResponseTemplate::new(201).set_body_json(json!({"number": 40})),
+            )
+            .await;
+            let filed = file_for(
+                db.connection(),
+                kind,
+                &[id],
+                &gh_settings(&[]),
+                &api(&server),
+                &fixture_clock(),
+                &unstopped(),
+            )
+            .await;
+            let link = link_of(&db, kind, id).await;
+            let calls = requested_calls(&server).await;
+            (filed, link, calls)
+        },
+        |(filed, link, calls): &(github::BatchReport, Link, Vec<(String, String)>)| {
+            assert!(
+                filed.linked.is_empty(),
+                "a rate-limited reopen stores nothing"
+            );
+            assert_eq!(
+                filed.stopped,
+                Some(github::BatchStop::RateLimited),
+                "the batch ends as rate limited"
+            );
+            assert_eq!(
+                calls,
+                &vec![("PATCH".to_owned(), "/repos/acme/app/issues/12".to_owned())],
+                "the rate limit stops the batch after the reopen"
+            );
+            assert_eq!(link.number, None, "no link is stored");
+        },
     )
     .await;
 
-    let (filed, logged) = CapturedLog::during_call(file_for(
-        db.connection(),
-        kind,
-        &[id],
-        &gh_settings(&[]),
-        &api(&server),
-        &fixture_clock(),
-        &unstopped(),
-    ))
-    .await;
-
-    assert!(
-        filed.linked.is_empty(),
-        "a rate-limited reopen stores nothing"
-    );
-    assert_eq!(
-        filed.stopped,
-        Some(github::BatchStop::RateLimited),
-        "the batch ends as rate limited"
-    );
-    assert_eq!(
-        requested_calls(&server).await,
-        vec![("PATCH".to_owned(), "/repos/acme/app/issues/12".to_owned())],
-        "the rate limit stops the batch after the reopen"
-    );
-    assert_eq!(
-        link_of(&db, kind, id).await.number,
-        None,
-        "no link is stored"
-    );
     let limited = lines_with(&logged, "Tracker rate limit; stopping the filing batch");
     assert_eq!(limited.len(), 1, "{logged}");
     assert!(
@@ -582,50 +587,55 @@ async fn a_429_reopen_stops_the_batch_with_nothing_stored_for_a_job() {
 /// A Repo the token may not reopen is skipped for that reason alone: the batch
 /// carries no create and stores nothing, and the log says which Repo was skipped.
 async fn a_denied_reopen_skips_that_repo(kind: EntityKind) {
-    let (db, id) = flaky_with_last_closed(kind, 10).await;
-    let server = MockServer::start().await;
-    mount_patch(
-        &server,
-        "acme/app",
-        12,
-        ResponseTemplate::new(403).set_body_json(json!({"message": "Forbidden"})),
-    )
-    .await;
-    mount_create(
-        &server,
-        ResponseTemplate::new(201).set_body_json(json!({"number": 40})),
+    let (_, logged) = captured_and_plain(
+        || async {
+            let (db, id) = flaky_with_last_closed(kind, 10).await;
+            let server = MockServer::start().await;
+            mount_patch(
+                &server,
+                "acme/app",
+                12,
+                ResponseTemplate::new(403).set_body_json(json!({"message": "Forbidden"})),
+            )
+            .await;
+            mount_create(
+                &server,
+                ResponseTemplate::new(201).set_body_json(json!({"number": 40})),
+            )
+            .await;
+            let filed = file_for(
+                db.connection(),
+                kind,
+                &[id],
+                &gh_settings(&[]),
+                &api(&server),
+                &fixture_clock(),
+                &unstopped(),
+            )
+            .await;
+            let link = link_of(&db, kind, id).await;
+            let calls = requested_calls(&server).await;
+            (filed, link, calls)
+        },
+        |(filed, link, calls): &(github::BatchReport, Link, Vec<(String, String)>)| {
+            assert!(
+                filed.linked.is_empty(),
+                "a Repo the reopen was denied for stores nothing"
+            );
+            assert!(
+                filed.stopped.is_none(),
+                "a skipped Repo does not end the batch"
+            );
+            assert_eq!(
+                calls,
+                &vec![("PATCH".to_owned(), "/repos/acme/app/issues/12".to_owned())],
+                "the denied reopen is not followed by the create"
+            );
+            assert_eq!(link.number, None, "no link is stored");
+        },
     )
     .await;
 
-    let (filed, logged) = CapturedLog::during_call(file_for(
-        db.connection(),
-        kind,
-        &[id],
-        &gh_settings(&[]),
-        &api(&server),
-        &fixture_clock(),
-        &unstopped(),
-    ))
-    .await;
-
-    assert!(
-        filed.linked.is_empty(),
-        "a Repo the reopen was denied for stores nothing"
-    );
-    assert!(
-        filed.stopped.is_none(),
-        "a skipped Repo does not end the batch"
-    );
-    assert_eq!(
-        requested_calls(&server).await,
-        vec![("PATCH".to_owned(), "/repos/acme/app/issues/12".to_owned())],
-        "the denied reopen is not followed by the create"
-    );
-    assert_eq!(
-        link_of(&db, kind, id).await.number,
-        None,
-        "no link is stored"
-    );
     let skipped = lines_with(&logged, "Tracker issue reopen skipped for this Repo");
     assert_eq!(skipped.len(), 1, "{logged}");
     assert!(
@@ -653,47 +663,52 @@ async fn a_denied_reopen_skips_that_repo_for_a_job() {
 /// A reopen that fails for a reason that is neither denial nor rate limit costs
 /// the row nothing: the batch goes on without a create and stores no link.
 async fn a_reopen_that_fails_for_another_reason_costs_the_row_nothing(kind: EntityKind) {
-    let (db, id) = flaky_with_last_closed(kind, 10).await;
-    let server = MockServer::start().await;
-    mount_patch(
-        &server,
-        "acme/app",
-        12,
-        ResponseTemplate::new(500).set_body_json(json!({"message": "Server Error"})),
-    )
-    .await;
-    mount_create(
-        &server,
-        ResponseTemplate::new(201).set_body_json(json!({"number": 40})),
+    let (_, logged) = captured_and_plain(
+        || async {
+            let (db, id) = flaky_with_last_closed(kind, 10).await;
+            let server = MockServer::start().await;
+            mount_patch(
+                &server,
+                "acme/app",
+                12,
+                ResponseTemplate::new(500).set_body_json(json!({"message": "Server Error"})),
+            )
+            .await;
+            mount_create(
+                &server,
+                ResponseTemplate::new(201).set_body_json(json!({"number": 40})),
+            )
+            .await;
+            let filed = file_for(
+                db.connection(),
+                kind,
+                &[id],
+                &gh_settings(&[]),
+                &api(&server),
+                &fixture_clock(),
+                &unstopped(),
+            )
+            .await;
+            let link = link_of(&db, kind, id).await;
+            let calls = requested_calls(&server).await;
+            (filed, link, calls)
+        },
+        |(filed, link, calls): &(github::BatchReport, Link, Vec<(String, String)>)| {
+            assert!(filed.linked.is_empty(), "a failed reopen stores nothing");
+            assert!(
+                filed.stopped.is_none(),
+                "a failed row does not end the batch"
+            );
+            assert_eq!(
+                calls,
+                &vec![("PATCH".to_owned(), "/repos/acme/app/issues/12".to_owned())],
+                "the failed reopen is not followed by the create"
+            );
+            assert_eq!(link.number, None, "no link is stored");
+        },
     )
     .await;
 
-    let (filed, logged) = CapturedLog::during_call(file_for(
-        db.connection(),
-        kind,
-        &[id],
-        &gh_settings(&[]),
-        &api(&server),
-        &fixture_clock(),
-        &unstopped(),
-    ))
-    .await;
-
-    assert!(filed.linked.is_empty(), "a failed reopen stores nothing");
-    assert!(
-        filed.stopped.is_none(),
-        "a failed row does not end the batch"
-    );
-    assert_eq!(
-        requested_calls(&server).await,
-        vec![("PATCH".to_owned(), "/repos/acme/app/issues/12".to_owned())],
-        "the failed reopen is not followed by the create"
-    );
-    assert_eq!(
-        link_of(&db, kind, id).await.number,
-        None,
-        "no link is stored"
-    );
     let failed_row = lines_with(&logged, "Tracker issue reopen failed");
     assert_eq!(failed_row.len(), 1, "{logged}");
     assert!(
@@ -715,38 +730,54 @@ async fn a_reopen_that_fails_for_another_reason_costs_the_row_nothing_for_a_job(
 /// A reopen comment that fails costs nothing: the issue is open again and the
 /// link is stored, and the log says the comment was the only casualty.
 async fn a_failed_reopen_comment_leaves_the_reopen_standing(kind: EntityKind) {
-    let (db, id) = flaky_with_last_closed(kind, 10).await;
-    let server = MockServer::start().await;
-    mount_patch(
-        &server,
-        "acme/app",
-        12,
-        ResponseTemplate::new(200).set_body_json(json!({"number": 12, "state": "open"})),
+    let (_, logged) = captured_and_plain(
+        || async {
+            let (db, id) = flaky_with_last_closed(kind, 10).await;
+            let server = MockServer::start().await;
+            mount_patch(
+                &server,
+                "acme/app",
+                12,
+                ResponseTemplate::new(200).set_body_json(json!({"number": 12, "state": "open"})),
+            )
+            .await;
+            mount_comment(&server, "acme/app", 12, ResponseTemplate::new(500)).await;
+            let filed = file_for(
+                db.connection(),
+                kind,
+                &[id],
+                &gh_settings(&[]),
+                &api(&server),
+                &fixture_clock(),
+                &unstopped(),
+            )
+            .await;
+            let link = link_of(&db, kind, id).await;
+            let calls = requested_calls(&server).await;
+            (filed, link, calls, id)
+        },
+        |(filed, link, calls, id): &(github::BatchReport, Link, Vec<(String, String)>, i32)| {
+            assert_eq!(
+                filed.linked.iter().copied().collect::<Vec<_>>(),
+                vec![*id],
+                "the reopen is linked even though its comment failed"
+            );
+            assert_eq!(link.number, Some(12), "the reopened issue is linked");
+            assert_eq!(
+                calls,
+                &vec![
+                    ("PATCH".to_owned(), "/repos/acme/app/issues/12".to_owned()),
+                    (
+                        "POST".to_owned(),
+                        "/repos/acme/app/issues/12/comments".to_owned()
+                    ),
+                ],
+                "the reopen is patched and its comment posted"
+            );
+        },
     )
     .await;
-    mount_comment(&server, "acme/app", 12, ResponseTemplate::new(500)).await;
 
-    let (filed, logged) = CapturedLog::during_call(file_for(
-        db.connection(),
-        kind,
-        &[id],
-        &gh_settings(&[]),
-        &api(&server),
-        &fixture_clock(),
-        &unstopped(),
-    ))
-    .await;
-
-    assert_eq!(
-        filed.linked.into_iter().collect::<Vec<_>>(),
-        vec![id],
-        "the reopen is linked even though its comment failed"
-    );
-    assert_eq!(
-        link_of(&db, kind, id).await.number,
-        Some(12),
-        "the reopened issue is linked"
-    );
     let comment_failed = lines_with(&logged, "the reopen comment failed");
     assert_eq!(comment_failed.len(), 1, "{logged}");
     assert!(
@@ -776,47 +807,57 @@ async fn a_failed_reopen_comment_leaves_the_reopen_standing_for_a_job() {
 /// A row deleted while reopening leaves the freshly reopened issue open: the
 /// store affects no row, the batch goes on, and the log says what happened.
 async fn a_row_deleted_while_reopening_leaves_the_issue_open(kind: EntityKind) {
-    let (db, id) = flaky_with_last_closed(kind, 10).await;
-    let server = MockServer::start().await;
-    mount_patch(
-        &server,
-        "acme/app",
-        12,
-        ResponseTemplate::new(200).set_body_json(json!({"number": 12, "state": "open"})),
+    let (_, logged) = captured_and_plain(
+        || async {
+            let (db, id) = flaky_with_last_closed(kind, 10).await;
+            let server = MockServer::start().await;
+            mount_patch(
+                &server,
+                "acme/app",
+                12,
+                ResponseTemplate::new(200).set_body_json(json!({"number": 12, "state": "open"})),
+            )
+            .await;
+            mount_comment(&server, "acme/app", 12, ResponseTemplate::new(201)).await;
+            // The admin delete wins the race: a trigger that suppresses the row's UPDATE
+            // makes the link store affect no row, which is what a vanished row behaves as.
+            vanish_on_update(&db, link_table(kind), id).await;
+            let filed = file_for(
+                db.connection(),
+                kind,
+                &[id],
+                &gh_settings(&[]),
+                &api(&server),
+                &fixture_clock(),
+                &unstopped(),
+            )
+            .await;
+            let link = link_of(&db, kind, id).await;
+            let calls = requested_calls(&server).await;
+            (filed, link, calls)
+        },
+        |(filed, link, calls): &(github::BatchReport, Link, Vec<(String, String)>)| {
+            assert!(filed.linked.is_empty(), "a vanished row is not a link");
+            assert!(
+                filed.stopped.is_none(),
+                "a vanished row does not end the batch"
+            );
+            assert_eq!(
+                calls,
+                &vec![
+                    ("PATCH".to_owned(), "/repos/acme/app/issues/12".to_owned()),
+                    (
+                        "POST".to_owned(),
+                        "/repos/acme/app/issues/12/comments".to_owned()
+                    ),
+                ],
+                "the issue is reopened and commented before the store learns the row is gone"
+            );
+            assert_eq!(link.number, None, "the vanished row stores no link");
+        },
     )
     .await;
-    mount_comment(&server, "acme/app", 12, ResponseTemplate::new(201)).await;
-    // The admin delete wins the race: a trigger that suppresses the row's UPDATE
-    // makes the link store affect no row, which is what a vanished row behaves as.
-    vanish_on_update(&db, link_table(kind), id).await;
 
-    let (filed, logged) = CapturedLog::during_call(file_for(
-        db.connection(),
-        kind,
-        &[id],
-        &gh_settings(&[]),
-        &api(&server),
-        &fixture_clock(),
-        &unstopped(),
-    ))
-    .await;
-
-    assert!(filed.linked.is_empty(), "a vanished row is not a link");
-    assert!(
-        filed.stopped.is_none(),
-        "a vanished row does not end the batch"
-    );
-    assert_eq!(
-        requested_calls(&server).await,
-        vec![
-            ("PATCH".to_owned(), "/repos/acme/app/issues/12".to_owned()),
-            (
-                "POST".to_owned(),
-                "/repos/acme/app/issues/12/comments".to_owned()
-            ),
-        ],
-        "the issue is reopened and commented before the store learns the row is gone"
-    );
     let row_gone = lines_with(&logged, "row deleted (admin delete) while reopening");
     assert_eq!(row_gone.len(), 1, "{logged}");
     assert!(
@@ -840,51 +881,56 @@ async fn a_row_deleted_while_reopening_leaves_the_issue_open_for_a_job() {
 /// A reopen whose link cannot be stored ends the batch: the issue stays open and
 /// the log says the store, not GitHub, is what failed.
 async fn a_reopen_store_failure_stops_the_batch(kind: EntityKind) {
-    let (db, id) = flaky_with_last_closed(kind, 10).await;
-    let server = MockServer::start().await;
-    mount_patch(
-        &server,
-        "acme/app",
-        12,
-        ResponseTemplate::new(200).set_body_json(json!({"number": 12, "state": "open"})),
+    let (_, logged) = captured_and_plain(
+        || async {
+            let (db, id) = flaky_with_last_closed(kind, 10).await;
+            let server = MockServer::start().await;
+            mount_patch(
+                &server,
+                "acme/app",
+                12,
+                ResponseTemplate::new(200).set_body_json(json!({"number": 12, "state": "open"})),
+            )
+            .await;
+            mount_comment(&server, "acme/app", 12, ResponseTemplate::new(201)).await;
+            fail_link_stores(&db, link_table(kind)).await;
+            let filed = file_for(
+                db.connection(),
+                kind,
+                &[id],
+                &gh_settings(&[]),
+                &api(&server),
+                &fixture_clock(),
+                &unstopped(),
+            )
+            .await;
+            let link = link_of(&db, kind, id).await;
+            let calls = requested_calls(&server).await;
+            (filed, link, calls)
+        },
+        |(filed, link, calls): &(github::BatchReport, Link, Vec<(String, String)>)| {
+            assert!(filed.linked.is_empty(), "a failed store links nothing");
+            assert_eq!(
+                filed.stopped,
+                Some(github::BatchStop::StoreFailed),
+                "the batch reports why it ended"
+            );
+            assert_eq!(
+                calls,
+                &vec![
+                    ("PATCH".to_owned(), "/repos/acme/app/issues/12".to_owned()),
+                    (
+                        "POST".to_owned(),
+                        "/repos/acme/app/issues/12/comments".to_owned()
+                    ),
+                ],
+                "the reopen comment is posted before the store is reached"
+            );
+            assert_eq!(link.number, None, "no link is stored");
+        },
     )
     .await;
-    mount_comment(&server, "acme/app", 12, ResponseTemplate::new(201)).await;
-    fail_link_stores(&db, link_table(kind)).await;
 
-    let (filed, logged) = CapturedLog::during_call(file_for(
-        db.connection(),
-        kind,
-        &[id],
-        &gh_settings(&[]),
-        &api(&server),
-        &fixture_clock(),
-        &unstopped(),
-    ))
-    .await;
-
-    assert!(filed.linked.is_empty(), "a failed store links nothing");
-    assert_eq!(
-        filed.stopped,
-        Some(github::BatchStop::StoreFailed),
-        "the batch reports why it ended"
-    );
-    assert_eq!(
-        requested_calls(&server).await,
-        vec![
-            ("PATCH".to_owned(), "/repos/acme/app/issues/12".to_owned()),
-            (
-                "POST".to_owned(),
-                "/repos/acme/app/issues/12/comments".to_owned()
-            ),
-        ],
-        "the reopen comment is posted before the store is reached"
-    );
-    assert_eq!(
-        link_of(&db, kind, id).await.number,
-        None,
-        "no link is stored"
-    );
     let failed_store = lines_with(&logged, "could not store its link");
     assert_eq!(failed_store.len(), 1, "{logged}");
     assert!(
@@ -915,42 +961,65 @@ async fn a_reopen_store_failure_stops_the_batch_for_a_job() {
 /// a fresh issue, and that link's store failing ends the batch.
 #[tokio::test]
 async fn a_last_closed_read_that_fails_files_fresh_and_the_store_stops_the_batch() {
-    let (db, id) = flaky_with_last_closed(EntityKind::Test, 10).await;
-    // The read of the remembered closes is what fails: the columns it selects
-    // are gone, which is what a schema drift the server does not know behaves as.
-    db.connection()
-        .execute_unprepared("ALTER TABLE issue_links DROP COLUMN closed_at CASCADE")
-        .await
-        .expect("the close column is dropped");
-    let server = MockServer::start().await;
-    mount_create(
-        &server,
-        ResponseTemplate::new(201).set_body_json(json!({"number": 40})),
+    let (_, logged) = captured_and_plain(
+        || async {
+            let (db, id) = flaky_with_last_closed(EntityKind::Test, 10).await;
+            // The read of the remembered closes is what fails: the columns it selects
+            // are gone, which is what a schema drift the server does not know behaves as.
+            db.connection()
+                .execute_unprepared("ALTER TABLE issue_links DROP COLUMN closed_at CASCADE")
+                .await
+                .expect("the close column is dropped");
+            let server = MockServer::start().await;
+            mount_create(
+                &server,
+                ResponseTemplate::new(201).set_body_json(json!({"number": 40})),
+            )
+            .await;
+            let filed = file_for(
+                db.connection(),
+                EntityKind::Test,
+                &[id],
+                &gh_settings(&[]),
+                &api(&server),
+                &fixture_clock(),
+                &unstopped(),
+            )
+            .await;
+            let calls = requested_calls(&server).await;
+            let state = db
+                .connection()
+                .query_one_raw(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    "SELECT state FROM issue_links WHERE test_case_id = $1".to_owned(),
+                    [Value::from(id)],
+                ))
+                .await
+                .expect("the link row reads")
+                .map(|row| row.try_get::<String>("", "state").expect("a state"));
+            (filed, calls, state)
+        },
+        |(filed, calls, state): &(github::BatchReport, Vec<(String, String)>, Option<String>)| {
+            assert!(filed.linked.is_empty(), "a failed store links nothing");
+            assert_eq!(
+                filed.stopped,
+                Some(github::BatchStop::StoreFailed),
+                "the batch reports why it ended"
+            );
+            assert_eq!(
+                calls,
+                &vec![("POST".to_owned(), "/repos/acme/app/issues".to_owned())],
+                "the failed read costs only the reopen; the create still runs"
+            );
+            assert_eq!(
+                state.as_deref(),
+                Some("closed"),
+                "the fresh issue is not linked"
+            );
+        },
     )
     .await;
 
-    let (filed, logged) = CapturedLog::during_call(file_for(
-        db.connection(),
-        EntityKind::Test,
-        &[id],
-        &gh_settings(&[]),
-        &api(&server),
-        &fixture_clock(),
-        &unstopped(),
-    ))
-    .await;
-
-    assert!(filed.linked.is_empty(), "a failed store links nothing");
-    assert_eq!(
-        filed.stopped,
-        Some(github::BatchStop::StoreFailed),
-        "the batch reports why it ended"
-    );
-    assert_eq!(
-        requested_calls(&server).await,
-        vec![("POST".to_owned(), "/repos/acme/app/issues".to_owned())],
-        "the failed read costs only the reopen; the create still runs"
-    );
     let unreadable = lines_with(&logged, "could not read the closes a re-arm remembered");
     assert_eq!(unreadable.len(), 1, "{logged}");
     assert!(
@@ -964,28 +1033,36 @@ async fn a_last_closed_read_that_fails_files_fresh_and_the_store_stops_the_batch
 /// A GitHub nothing answers ends the batch at the reopen, with nothing stored.
 #[tokio::test]
 async fn a_network_error_at_the_reopen_stops_the_batch_and_stores_nothing() {
-    let (db, id) = flaky_with_last_closed(EntityKind::Test, 10).await;
-    // Nothing listens on this port.
-    let api = "http://127.0.0.1:1".to_owned();
-
-    let (filed, logged) = CapturedLog::during_call(file_for(
-        db.connection(),
-        EntityKind::Test,
-        &[id],
-        &gh_settings(&[]),
-        &api,
-        &fixture_clock(),
-        &unstopped(),
-    ))
+    let (_, logged) = captured_and_plain(
+        || async {
+            let (db, id) = flaky_with_last_closed(EntityKind::Test, 10).await;
+            // Nothing listens on this port.
+            let api = "http://127.0.0.1:1".to_owned();
+            let filed = file_for(
+                db.connection(),
+                EntityKind::Test,
+                &[id],
+                &gh_settings(&[]),
+                &api,
+                &fixture_clock(),
+                &unstopped(),
+            )
+            .await;
+            let link = link_of(&db, EntityKind::Test, id).await;
+            (filed, link)
+        },
+        |(filed, link): &(github::BatchReport, Link)| {
+            assert!(filed.linked.is_empty());
+            assert_eq!(
+                filed.stopped,
+                Some(github::BatchStop::Unreachable),
+                "the batch reports that nothing answered"
+            );
+            assert_eq!(link.number, None, "no link is stored");
+        },
+    )
     .await;
 
-    assert!(filed.linked.is_empty());
-    assert_eq!(
-        filed.stopped,
-        Some(github::BatchStop::Unreachable),
-        "the batch reports that nothing answered"
-    );
-    assert_eq!(link_of(&db, EntityKind::Test, id).await.number, None);
     let unreachable = lines_with(&logged, "Tracker unreachable, skipping issue filing");
     assert_eq!(unreachable.len(), 1, "{logged}");
     assert!(
@@ -2509,38 +2586,51 @@ async fn the_failure_gate_counts_the_overall_window_only() {
 
 #[tokio::test]
 async fn a_job_history_that_cannot_be_read_is_logged_and_the_issue_still_files() {
-    let db = TestDb::new().await.expect("a test database");
-    let job = flaky_job(&db).await;
-    let server = MockServer::start().await;
-    mount_create(
-        &server,
-        ResponseTemplate::new(201).set_body_json(json!({"number": 8})),
+    let ((_, _, _, job), logged) = captured_and_plain(
+        || async {
+            let db = TestDb::new().await.expect("a test database");
+            let job = flaky_job(&db).await;
+            let server = MockServer::start().await;
+            mount_create(
+                &server,
+                ResponseTemplate::new(201).set_body_json(json!({"number": 8})),
+            )
+            .await;
+            // The Job's evidence cannot be read, so the body is filed without it.
+            db.connection()
+                .execute_unprepared("DROP TABLE job_executions CASCADE")
+                .await
+                .expect("the Job executions table is dropped");
+            let filed = file_for(
+                db.connection(),
+                EntityKind::Job,
+                &[job],
+                &gh_settings(&[]),
+                &api(&server),
+                &system_clock(),
+                &unstopped(),
+            )
+            .await;
+            let link = link_of(&db, EntityKind::Job, job).await;
+            let calls = requested_calls(&server).await;
+            (filed, link, calls, job)
+        },
+        |(filed, link, calls, job): &(github::BatchReport, Link, Vec<(String, String)>, i32)| {
+            assert_eq!(
+                filed.linked.iter().copied().collect::<Vec<_>>(),
+                vec![*job],
+                "a Job it could not read the evidence for is still filed"
+            );
+            assert_eq!(link.number, Some(8), "the filed issue is linked");
+            assert_eq!(
+                calls,
+                &vec![("POST".to_owned(), "/repos/acme/app/issues".to_owned())],
+                "the issue is created once"
+            );
+        },
     )
     .await;
-    // The Job's evidence cannot be read, so the body is filed without it.
-    db.connection()
-        .execute_unprepared("DROP TABLE job_executions CASCADE")
-        .await
-        .expect("the Job executions table is dropped");
 
-    let logged = Box::pin(CapturedLog::during(async {
-        let filed = file_for(
-            db.connection(),
-            EntityKind::Job,
-            &[job],
-            &gh_settings(&[]),
-            &api(&server),
-            &system_clock(),
-            &unstopped(),
-        )
-        .await;
-        assert_eq!(
-            filed.linked.into_iter().collect::<Vec<_>>(),
-            vec![job],
-            "a Job it could not read the evidence for is still filed"
-        );
-    }))
-    .await;
     // J13's requirement is that the dropped error is not swallowed, and a log line
     // is the only place it can appear: nothing in the answer carries it.
     let warnings = lines_with(&logged, "could not read a Job's Executions");
@@ -2549,6 +2639,54 @@ async fn a_job_history_that_cannot_be_read_is_logged_and_the_issue_still_files()
     assert!(
         warnings[0].contains(&format!("entity_id={job}")),
         "{logged}"
+    );
+}
+
+/// A source-Forge read that fails costs only the body's permalink data: the
+/// issue is still filed and the batch report names the filed row.
+#[tokio::test]
+async fn a_source_forge_read_that_fails_still_files_the_issue() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test(&db).await;
+    let server = MockServer::start().await;
+    mount_create(
+        &server,
+        ResponseTemplate::new(201).set_body_json(json!({"number": 7})),
+    )
+    .await;
+    // The source-Forge read joins pipelines, so dropping the table fails only
+    // that read: the Repo's Tracker and the candidate still resolve.
+    db.connection()
+        .execute_unprepared("DROP TABLE pipelines CASCADE")
+        .await
+        .expect("the pipelines table is dropped");
+
+    let filed = file_for(
+        db.connection(),
+        EntityKind::Test,
+        &[test],
+        &gh_settings(&[]),
+        &api(&server),
+        &system_clock(),
+        &unstopped(),
+    )
+    .await;
+
+    assert_eq!(
+        filed.linked.iter().copied().collect::<Vec<_>>(),
+        vec![test],
+        "the row is filed without its source Forge"
+    );
+    assert_eq!(filed.stopped, None, "the batch runs to its end");
+    assert_eq!(
+        requested_calls(&server).await,
+        vec![("POST".to_owned(), "/repos/acme/app/issues".to_owned())],
+        "the create is sent once"
+    );
+    assert_eq!(
+        link_of(&db, EntityKind::Test, test).await.number,
+        Some(7),
+        "the created issue is linked"
     );
 }
 
@@ -3096,6 +3234,157 @@ async fn a_tracker_deleted_while_filing_closes_the_new_issue() {
         "the issue the vanished Tracker stranded is commented on and closed"
     );
     assert_eq!(link_of(&db, EntityKind::Test, test).await.number, None);
+}
+
+#[tokio::test]
+async fn a_permanent_create_refusal_clears_the_pending_create_row() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test(&db).await;
+    let tracker_id = flakeradar_test_support::ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
+    let target = flakeradar_db::issue_links::IssueTarget {
+        entity: EntityKind::Test,
+        entity_id: test,
+    };
+    let _ = flakeradar_db::tracker_write_keys::key_for(
+        db.connection(),
+        target,
+        flakeradar_db::tracker_write_keys::Operation::Create,
+        tracker_id,
+        "acme/app",
+        "",
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("a pending create row");
+    assert_eq!(
+        flakeradar_db::tracker_write_keys::pending_creates(db.connection(), FIXTURE_INSTANT)
+            .await
+            .expect("pending creates read")
+            .len(),
+        1
+    );
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(ResponseTemplate::new(422).set_body_string("refused"))
+        .mount(&server)
+        .await;
+
+    let filed = file_for(
+        db.connection(),
+        EntityKind::Test,
+        &[test],
+        &gh_settings(&[]),
+        &api(&server),
+        &system_clock(),
+        &unstopped(),
+    )
+    .await;
+    assert!(filed.linked.is_empty());
+    assert!(
+        flakeradar_db::tracker_write_keys::pending_creates(db.connection(), FIXTURE_INSTANT)
+            .await
+            .expect("pending creates read")
+            .is_empty(),
+        "a permanent refusal clears the pending create row"
+    );
+}
+
+#[tokio::test]
+async fn a_permanent_refusal_whose_pending_create_clear_fails_logs_and_skips_the_row() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test(&db).await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(ResponseTemplate::new(422).set_body_string("refused"))
+        .mount(&server)
+        .await;
+    let settings = gh_settings(&[]);
+    let loaded = crate::support::trackers_for_with_token(
+        db.connection(),
+        &settings,
+        &api(&server),
+        Some(TOKEN),
+    )
+    .await;
+    db.connection()
+        .execute_unprepared("ALTER TABLE tracker_write_keys RENAME TO tracker_write_keys_hidden")
+        .await
+        .expect("the table is hidden");
+
+    let (filed, logged) = CapturedLog::during_call(async {
+        flakeradar::trackers::filing::file_for_clients(
+            db.connection(),
+            EntityKind::Test,
+            &[test],
+            &settings,
+            &loaded,
+            &system_clock(),
+            &unstopped(),
+        )
+        .await
+    })
+    .await;
+    assert!(filed.linked.is_empty());
+    assert_eq!(
+        requested_paths(&server).await,
+        vec!["/repos/acme/app/issues"],
+        "the permanent refusal costs only its row"
+    );
+    assert!(
+        logged.contains("Tracker write key could not be cleared after a permanent refusal"),
+        "{logged}"
+    );
+}
+
+#[tokio::test]
+async fn a_person_link_during_a_batch_stops_the_next_create() {
+    let db = TestDb::new().await.expect("a test database");
+    let first = flaky_test_in(&db, "acme/app", "first", "first").await;
+    let second = flaky_test_in(&db, "acme/app", "second", "second").await;
+    let server = MockServer::start().await;
+    let url = db.url().to_owned();
+    let sql = format!(
+        "INSERT INTO issue_links (test_case_id, tracker_id, destination, issue_id, key, url, \
+         state, filed) SELECT {second}, id, 'acme/app', '99', '99', \
+         'https://github.com/acme/app/issues/99', 'open', false FROM trackers WHERE is_default"
+    );
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(move |_request: &Request| {
+            if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                stage_mid_request(&url, sql.clone());
+            }
+            ResponseTemplate::new(201).set_body_json(json!({"number": 7}))
+        })
+        .mount(&server)
+        .await;
+
+    let filed = file_for(
+        db.connection(),
+        EntityKind::Test,
+        &[first, second],
+        &gh_settings(&[]),
+        &api(&server),
+        &system_clock(),
+        &unstopped(),
+    )
+    .await;
+    assert_eq!(
+        requested_paths(&server).await,
+        vec!["/repos/acme/app/issues"],
+        "the filer sent a create for the second Test after a person linked it"
+    );
+    assert_eq!(filed.linked.into_iter().collect::<Vec<_>>(), vec![first]);
+    assert_eq!(link_of(&db, EntityKind::Test, first).await.number, Some(7));
+    let kept = link_of(&db, EntityKind::Test, second).await;
+    assert_eq!(kept.number, Some(99), "the person's link was kept");
+    assert_eq!(kept.filed, Some(false), "the link is the person's");
 }
 
 #[tokio::test]

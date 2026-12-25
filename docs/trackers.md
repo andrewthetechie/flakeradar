@@ -43,7 +43,9 @@ It also shows the credential state, last success, and last error.
 
 The credential is never shown again. Replace it on the same Tracker without
 losing its Issue links. Changing the Tracker's address or kind removes the
-credential in the same change. Enter the credential again after that change.
+credential and every pending write key in the same change, including hand-back
+rows left by a stopped filing batch. Enter the credential again after that
+change.
 
 Changing the address of a Tracker with live Issue links needs `confirm=true`.
 An unconfirmed change answers `409` with the live-link count. Existing links

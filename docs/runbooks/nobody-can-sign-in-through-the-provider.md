@@ -39,7 +39,7 @@ exchange and `UserInfo`. The person's browser must also reach it.
 | `no_group_match` | The provider sent known groups, but no Group mapping rule matches them. A known identity also loses its sessions and MCP connections. | Add the group to `/admin/group-mappings` or fix the person's provider group. A link target keeps its password and sessions until a rule matches. |
 | `unknown_identity` | No Group mapping rules exist, so FlakeRadar does not create Users at first login. | Create the User on `/admin/users` without a password and send the single-use link. Or add Group mapping rules. |
 | `username_missing` | A first login had no usable username claim, or 50 username candidates were already taken. | Check `OIDC_USERNAME_CLAIM` and the provider claim. Create the User with `/admin/users` and send a link. |
-| `identity_in_use` | The provider identity already belongs to another User, or two first logins raced. | Check the User's provider identity on `/admin/users`. Try again once. |
+| `identity_in_use` | The provider identity already belongs to another User, or another login created it at the same time. | Check the User's provider identity on `/admin/users`. Try again once. |
 | `link_unknown`, `link_expired`, `link_used` | The link was replaced, cancelled, expired after 7 days, or already used. | Send a new single-use link from `/admin/users`. |
 | `disabled` | The User is disabled in FlakeRadar. A disabled User stays disabled whatever the provider says. | Click **Enable** on `/admin/users` if the person should return. |
 | `last_local_admin` | A link would convert the last active local admin to a Federated User. | Create another active local admin first. |

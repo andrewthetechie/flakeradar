@@ -30,6 +30,9 @@ docker compose logs --since 24h flakeradar | grep -E 'Tracker|tracker\.'
 | `Tracker issue creation failed` | The Tracker refused the issue. The line has the status and the answer. | Read the answer. For a plugin, also run `flakeradar tracker check`. |
 | `plugin answered an invalid ...` | The plugin broke the contract. | Run `flakeradar tracker check` and fix the named step. |
 | `Tracker issue filing could not store its write key` | The database refused the pending key write. | Inspect the database connection. |
+| `Tracker issue filing could not check for a live Issue link; skipped the row` | The database refused the read. | Inspect the database connection; the next Report files the test. |
+| `Tracker filing could not read its pending creates` | The database refused the read. | Inspect the database connection; the next Report files the test. |
+| `a live Issue link appeared before the create; skipped it` | Someone linked the Issue during the batch. | None. |
 | `status=404` on a sync check and a Tracker problem | The token cannot read the Destination. | Restore access; links are kept. |
 | `Tracker issue creation skipped for this Repo` with `Forgejo answered 404` (a Forgejo Tracker) | Issues are off in the repository, or the account of the token cannot see it. | Turn issues on in the repository, or give the account of the token access to it. |
 | `tracker.forgejo.label_missing` (a Forgejo Tracker) | Forgejo created the issue without its label. The issue link is correct. | Add the label on the issue in Forgejo. |
@@ -60,15 +63,22 @@ If the log has no line that explains it, check in this order:
 3. Nobody acknowledged the test or job.
 4. The test or job has no issue link already. A link in the `declined` state
    blocks filing until someone reopens the issue or removes the link.
-5. A new report arrived for it. FlakeRadar files issues only after it processes
-   a report.
+5. A new report arrived for it. FlakeRadar files issues after it processes a
+   report. A stopped filing batch leaves pending create rows that a leader term
+   that starts after the stop, for example after a restart, files without a new
+   report, for up to seven days, including Job candidates of a report whose
+   Test filing stopped. Fixed notes of that report wait for the next report,
+   and outcomes still waiting in the queue at exit are lost until the next
+   report that touches the test or job.
 
 ## Steps
 
 1. Correct the Tracker's address, credential, Destination or label on the
    Trackers page. Changes apply without a restart. Changing the address or kind
-   clears the stored credential and pending keys, so enter the credential
-   again. Replacing only the credential keeps pending keys. See
+   clears the stored credential and pending keys, including the hand-back rows
+   a stopped filing batch left, so enter the credential again. A stopped batch
+   then waits for the next report that touches its tests or jobs. Replacing
+   only the credential keeps pending keys. See
    [Trackers and Repos](../trackers.md) and
    [Turn on issue filing](../github-issues.md#turn-on-issue-filing).
 2. For a repository that uses the wrong Tracker, assign it on the Repos page.

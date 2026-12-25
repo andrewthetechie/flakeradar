@@ -112,7 +112,7 @@ and they still replace the other two.
 |---|---|---|
 | Kani | 62 harnesses in 3 crates, about 1,600 lines | About 7 minutes on an idle computer and more than 15 on a busy one, measured with 58 harnesses. The last four add about 35 seconds |
 | Verus | About 1,800 lines of proof and 800 lines of copy check, for about 240 lines of product code. 81 verified declarations | About 15 seconds |
-| TLA+ | 11 models and 78 configurations | About 70 seconds, four configurations side by side |
+| TLA+ | 12 models and 83 configurations | About 70 seconds, four configurations side by side |
 
 The tools found these problems in pure functions. Current callers cannot reach
 the first two:
@@ -173,11 +173,13 @@ commands and exits with code 2. A failed proof gives code 1.
 | Tool | Version | How the script finds it |
 |---|---|---|
 | Kani | 0.69.0, with its own Rust toolchain | `cargo kani` |
-| Verus | 0.2026.12.20.7c69201, with Rust 1.100.1 | `VERUS` or `PATH` |
+| Verus | 0.2026.12.20.7c69201, with its own Rust 1.100.1 toolchain | `VERUS` or `PATH` |
 | TLA+ tools | tlaplus 1.7.4 `tla2tools.jar`, Java 21 | `TLA2TOOLS_JAR` and `JAVA` |
 
-The TLA+ pin is 1.7.4 because the 1.8.0 release replaces its jar under the same
-tag. Check a downloaded tool against its checksum in `proofs.yml`.
+Verus needs its own Rust 1.100.1 toolchain, separate from the workspace
+`rust-toolchain.toml`. The TLA+ pin is 1.7.4 because the 1.8.0 release replaces
+its jar under the same tag. Check a downloaded tool against its checksum in
+`proofs.yml`.
 
 Kani does not change the Rust toolchain of the repository. The harnesses are
 behind `#[cfg(kani)]`, so a normal build does not compile them.

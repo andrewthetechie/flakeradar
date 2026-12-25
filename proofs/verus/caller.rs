@@ -5,6 +5,7 @@
 //! that sequence: a None peer gives None; an untrusted peer returns the peer
 //! and ignores the header; a trusted peer returns the first untrusted entry
 //! from the right, or the peer when every entry is trusted. Header parsing,
+//! the UTF-8 checks that fall back to the peer on an unreadable line or entry,
 //! `IpAddr::to_canonical` and `forwarded_address` are not part of this proof.
 
 // Rust guideline compliant 2026-07-21

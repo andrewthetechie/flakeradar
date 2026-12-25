@@ -1891,6 +1891,340 @@ async fn stopping_waits_for_a_filing_post_and_keeps_its_link() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_stop_between_candidates_requeues_the_outcome_without_finishing_it() {
+    let db = TestDb::new().await.expect("a test database");
+    let first = flaky_test(&db).await;
+    let second = flaky_test_in(&db, "next").await;
+    let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(GatedAnswer::new(arrived, release_rx, 201, 77))
+        .mount(&server)
+        .await;
+    let worker = legacy_worker(
+        &db,
+        Arc::new(settings()),
+        Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
+        Duration::from_secs(3600),
+    )
+    .await;
+    LeaderTask::start(&worker).await;
+    LeaderTask::enqueue(&worker, &processed(&[first, second]))
+        .expect("the queue takes the outcome");
+    tokio::time::timeout(flakeradar_test_support::WAIT_DEADLINE, arrived_rx)
+        .await
+        .expect("the first create arrives")
+        .expect("the create signals arrival");
+
+    let mut stopping = Box::pin(LeaderTask::stop(&worker));
+    let first_poll =
+        std::future::poll_fn(|cx| std::task::Poll::Ready(stopping.as_mut().poll(cx))).await;
+    assert!(
+        first_poll.is_pending(),
+        "stop waits for the in-flight create"
+    );
+    release_tx.send(()).expect("the held create releases");
+    stopping.await.expect("the worker stops");
+
+    assert_eq!(stored_number(&db, first).await, Some(77));
+    assert_eq!(
+        stored_number(&db, second).await,
+        None,
+        "the second Test was not filed in the stopped term"
+    );
+    assert_eq!(
+        worker.queue().finished(),
+        0,
+        "the interrupted outcome did not count as finished"
+    );
+    assert_eq!(
+        queued(worker.queue()),
+        1,
+        "the interrupted outcome stays queued for the next term"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_stop_after_a_skipped_repo_does_not_hand_that_repo_back() {
+    let db = TestDb::new().await.expect("a test database");
+    let first = flaky_test(&db).await;
+    let second = flaky_test_in(&db, "second").await;
+    let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(GatedAnswer::answering(
+            arrived,
+            release_rx,
+            403,
+            json!({"message": "Resource not accessible"}),
+        ))
+        .mount(&server)
+        .await;
+    let worker = legacy_worker(
+        &db,
+        Arc::new(settings()),
+        Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
+        Duration::from_secs(3600),
+    )
+    .await;
+    LeaderTask::start(&worker).await;
+    LeaderTask::enqueue(&worker, &processed(&[first, second]))
+        .expect("the queue takes the outcome");
+    tokio::time::timeout(flakeradar_test_support::WAIT_DEADLINE, arrived_rx)
+        .await
+        .expect("the first create arrives")
+        .expect("the create signals arrival");
+
+    let mut stopping = Box::pin(LeaderTask::stop(&worker));
+    let first_poll =
+        std::future::poll_fn(|cx| std::task::Poll::Ready(stopping.as_mut().poll(cx))).await;
+    assert!(
+        first_poll.is_pending(),
+        "stop waits for the in-flight create"
+    );
+    release_tx.send(()).expect("the held create releases");
+    stopping.await.expect("the worker stops");
+
+    assert_eq!(
+        stored_number(&db, first).await,
+        None,
+        "the denied create stored no link"
+    );
+    assert_eq!(
+        stored_number(&db, second).await,
+        None,
+        "the second Test of the skipped Repo was not filed"
+    );
+    assert_eq!(
+        worker.queue().finished(),
+        0,
+        "the interrupted outcome did not count as finished"
+    );
+    assert_eq!(queued(worker.queue()), 1);
+    let pending = flakeradar_db::tracker_write_keys::pending_creates(db.connection(), Utc::now())
+        .await
+        .expect("pending creates read");
+    assert!(
+        pending.is_empty(),
+        "a skipped Repo is not handed back as pending"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn the_rest_of_a_stopped_filing_batch_is_filed_after_a_restart() {
+    let db = TestDb::new().await.expect("a test database");
+    let first = flaky_test(&db).await;
+    let second = flaky_test_in(&db, "next").await;
+    let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let server = MockServer::start().await;
+    mount_open_issue(&server, 77).await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(GatedAnswer::new(arrived, release_rx, 201, 77))
+        .mount(&server)
+        .await;
+    let worker = legacy_worker(
+        &db,
+        Arc::new(settings()),
+        Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
+        Duration::from_secs(3600),
+    )
+    .await;
+    LeaderTask::start(&worker).await;
+    LeaderTask::enqueue(&worker, &processed(&[first, second]))
+        .expect("the queue takes the outcome");
+    tokio::time::timeout(flakeradar_test_support::WAIT_DEADLINE, arrived_rx)
+        .await
+        .expect("the first create arrives")
+        .expect("the create signals arrival");
+
+    let mut stopping = Box::pin(LeaderTask::stop(&worker));
+    let first_poll =
+        std::future::poll_fn(|cx| std::task::Poll::Ready(stopping.as_mut().poll(cx))).await;
+    assert!(
+        first_poll.is_pending(),
+        "stop waits for the in-flight create"
+    );
+    release_tx.send(()).expect("the held create releases");
+    stopping.await.expect("the worker stops");
+    drop(worker);
+
+    // The second Test gets issue 78. A new worker over the same database stands
+    // for the process that starts after the stopped one exits.
+    server.reset().await;
+    mount_open_issue(&server, 77).await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"number": 78})))
+        .mount(&server)
+        .await;
+    let restarted = legacy_worker(
+        &db,
+        Arc::new(settings()),
+        Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
+        Duration::from_secs(3600),
+    )
+    .await;
+    LeaderTask::start(&restarted).await;
+    wait_until(
+        "the rest of the batch is filed after the restart",
+        || async { stored_number(&db, second).await == Some(78) },
+    )
+    .await;
+    LeaderTask::stop(&restarted).await.expect("the task stops");
+
+    assert_eq!(stored_number(&db, first).await, Some(77));
+    assert_eq!(stored_number(&db, second).await, Some(78));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn the_job_of_a_stopped_outcome_is_filed_after_a_restart() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test(&db).await;
+    let job = flaky_job(&db).await;
+    let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let server = MockServer::start().await;
+    mount_open_issue(&server, 77).await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(GatedAnswer::new(arrived, release_rx, 201, 77))
+        .mount(&server)
+        .await;
+    let worker = legacy_worker(
+        &db,
+        Arc::new(settings()),
+        Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
+        Duration::from_secs(3600),
+    )
+    .await;
+    LeaderTask::start(&worker).await;
+    let mut outcome = processed(&[test]);
+    outcome.touched_job_ids = vec![job];
+    LeaderTask::enqueue(&worker, &outcome).expect("the queue takes the outcome");
+    tokio::time::timeout(flakeradar_test_support::WAIT_DEADLINE, arrived_rx)
+        .await
+        .expect("the first create arrives")
+        .expect("the create signals arrival");
+
+    let mut stopping = Box::pin(LeaderTask::stop(&worker));
+    let first_poll =
+        std::future::poll_fn(|cx| std::task::Poll::Ready(stopping.as_mut().poll(cx))).await;
+    assert!(
+        first_poll.is_pending(),
+        "stop waits for the in-flight create"
+    );
+    release_tx.send(()).expect("the held create releases");
+    stopping.await.expect("the worker stops");
+    drop(worker);
+
+    server.reset().await;
+    mount_open_issue(&server, 77).await;
+    let next = Arc::new(AtomicUsize::new(78));
+    let counter = Arc::clone(&next);
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(move |_request: &Request| {
+            let number = counter.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(201).set_body_json(json!({"number": number}))
+        })
+        .mount(&server)
+        .await;
+    let restarted = legacy_worker(
+        &db,
+        Arc::new(settings()),
+        Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
+        Duration::from_secs(3600),
+    )
+    .await;
+    LeaderTask::start(&restarted).await;
+    wait_until(
+        "the stopped outcome's Job is filed after the restart",
+        || async { link_of(&db, EntityKind::Job, job).await.number == Some(78) },
+    )
+    .await;
+    LeaderTask::stop(&restarted).await.expect("the task stops");
+
+    assert_eq!(stored_number(&db, test).await, Some(77));
+    assert_eq!(link_of(&db, EntityKind::Job, job).await.number, Some(78));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_failed_hand_back_write_stops_marking_the_rest() {
+    let db = TestDb::new().await.expect("a test database");
+    let first = flaky_test(&db).await;
+    let second = flaky_test_in(&db, "second").await;
+    let third = flaky_test_in(&db, "third").await;
+    for statement in [
+        "CREATE SEQUENCE hand_back_attempts",
+        "CREATE FUNCTION fail_hand_back() RETURNS trigger AS $$ BEGIN \
+         PERFORM nextval('hand_back_attempts'); \
+         RAISE EXCEPTION 'the write key store is broken'; END; $$ LANGUAGE plpgsql",
+        "CREATE TRIGGER fail_hand_back BEFORE INSERT OR UPDATE ON tracker_write_keys \
+         FOR EACH ROW EXECUTE FUNCTION fail_hand_back()",
+    ] {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the failing hand-back trigger installs");
+    }
+    let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(GatedAnswer::new(arrived, release_rx, 201, 77))
+        .mount(&server)
+        .await;
+    let worker = legacy_worker(
+        &db,
+        Arc::new(settings()),
+        Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
+        Duration::from_secs(3600),
+    )
+    .await;
+    LeaderTask::start(&worker).await;
+    LeaderTask::enqueue(&worker, &processed(&[first, second, third]))
+        .expect("the queue takes the outcome");
+    tokio::time::timeout(flakeradar_test_support::WAIT_DEADLINE, arrived_rx)
+        .await
+        .expect("the first create arrives")
+        .expect("the create signals arrival");
+
+    let mut stopping = Box::pin(LeaderTask::stop(&worker));
+    let first_poll =
+        std::future::poll_fn(|cx| std::task::Poll::Ready(stopping.as_mut().poll(cx))).await;
+    assert!(
+        first_poll.is_pending(),
+        "stop waits for the in-flight create"
+    );
+    release_tx.send(()).expect("the held create releases");
+    stopping.await.expect("the worker stops");
+
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT last_value FROM hand_back_attempts".to_owned(),
+        ))
+        .await
+        .expect("the attempt count reads")
+        .expect("one row");
+    let attempts: i64 = row.try_get("", "last_value").expect("an attempt count");
+    assert_eq!(
+        attempts, 1,
+        "the hand-back stops after the first failed upsert"
+    );
+    assert_eq!(worker.queue().finished(), 0);
+    assert_eq!(queued(worker.queue()), 1);
+}
+
 #[tokio::test]
 async fn an_outcome_requeued_by_a_broken_registry_is_retried_slowly_and_then_files() {
     let db = TestDb::new().await.expect("a test database");

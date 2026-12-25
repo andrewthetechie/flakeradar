@@ -19,7 +19,7 @@ use flakeradar_db::entities::{
     test_score_history,
 };
 use flakeradar_db::{
-    DbError,
+    DbError, DbSettings, PROCESSING_LOCK_KEY, connect_session,
     decision::{self, DecisionKind, ExpiredDecision},
     processing::ProcessingSettings,
     retention::RetentionSettings,
@@ -31,7 +31,10 @@ use flakeradar_test_support::{
     make_job_execution, make_job_score, make_pipeline, make_project, make_report, make_run,
     make_test_case, make_test_score,
 };
-use sea_orm::{ConnectionTrait as _, EntityTrait, QueryOrder as _};
+use sea_orm::{
+    ConnectionTrait as _, DatabaseConnection, DbBackend, EntityTrait, QueryOrder as _, Statement,
+    Value,
+};
 
 /// The instant every test measures its windows from.
 fn now() -> DateTime<FixedOffset> {
@@ -69,6 +72,76 @@ where
             .len(),
     )
     .unwrap_or(u64::MAX)
+}
+
+/// Takes the processing transaction key on a session of its own.
+async fn hold_processing_lock(db: &TestDb) -> DatabaseConnection {
+    let session = connect_session(db.url(), DbSettings::default())
+        .await
+        .expect("the holder session opens");
+    session
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT pg_advisory_lock($1)",
+            [Value::from(PROCESSING_LOCK_KEY)],
+        ))
+        .await
+        .expect("the holder takes the processing lock");
+    session
+}
+
+#[tokio::test]
+async fn a_prune_run_leaves_the_backlog_when_a_processing_transaction_holds_the_lock() {
+    let now = now();
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project()
+        .repo("acme/app")
+        .project("backend")
+        .create(&db)
+        .await;
+    let stale = make_report(&project, project.repo_id)
+        .status("processed")
+        .processed_at(days_before(now, 8))
+        .create(&db)
+        .await;
+    let holder = hold_processing_lock(&db).await;
+    let log = CapturedLog::install();
+
+    let result = run_prune(
+        db.connection(),
+        &RetentionSettings {
+            report_days: 7,
+            ..retention()
+        },
+        &processing(now),
+        &ScriptedMonotonic::new([0.0]),
+    )
+    .await
+    .expect("the prune run answers");
+    assert_eq!(result, flakeradar_db::retention::PruneResult::default());
+    assert_eq!(
+        log.lines_holding(
+            "Retention prune deferred because a processing transaction holds the lock"
+        )
+        .len(),
+        1,
+        "the busy prune logs its own event: {}",
+        log.lines()
+    );
+    assert!(
+        log.lines_holding("Retention prune finished").is_empty(),
+        "the busy prune does not log the finished line: {}",
+        log.lines()
+    );
+    assert!(
+        reports::Entity::find_by_id(stale.id)
+            .one(db.connection())
+            .await
+            .expect("the Report reads")
+            .is_some(),
+        "the Report stays while the processing transaction holds the lock"
+    );
+    holder.close().await.expect("the holder session closes");
 }
 
 #[tokio::test]
@@ -739,8 +812,8 @@ async fn audit_test_case_updates(db: &TestDb) {
 async fn test_case_updates(db: &TestDb) -> i64 {
     let row = db
         .connection()
-        .query_one_raw(sea_orm::Statement::from_string(
-            sea_orm::DbBackend::Postgres,
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
             "SELECT count(*) AS statements FROM test_case_update_audit",
         ))
         .await

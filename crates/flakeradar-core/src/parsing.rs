@@ -1378,8 +1378,8 @@ fn collect_case(
     if status.is_failing() && has_earlier_try && NEXTEST_FLAKY_MARKER.is_match(&message) {
         // The nextest flaky marker: that try passed.
         status = ExecutionStatus::Passed;
-        message = String::new();
-        details = String::new();
+        message.clear();
+        details.clear();
     }
     collector.push(ParsedCase {
         suite: suite_name.to_owned(),

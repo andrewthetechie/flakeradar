@@ -14,7 +14,8 @@ use flakeradar_core::federated::{Groups, VerifiedIdentity};
 use flakeradar_db::auth::{self as db_auth, AuthError, NewUser};
 use flakeradar_db::federated::{self, SignInFacts, SignInOutcome, SignInRefusal};
 use flakeradar_db::link;
-use flakeradar_test_support::{FIXTURE_INSTANT, TestDb, wait_until};
+use flakeradar_db::{DbSettings, connect_session};
+use flakeradar_test_support::{FIXTURE_INSTANT, TestDb, database_name, wait_until};
 use sea_orm::{ConnectionTrait, Statement, TransactionTrait};
 
 async fn local_user(db: &TestDb, name: &str, admin: bool) -> i64 {
@@ -220,6 +221,68 @@ async fn a_claimed_link_that_cannot_be_spent_rolls_the_login_back() {
             .expect("preview")
             .is_some(),
         "the rolled-back login leaves the link live"
+    );
+}
+
+#[tokio::test]
+async fn an_identity_store_failure_fails_the_login_without_consuming_the_link() {
+    let db = TestDb::new().await.expect("a test database");
+    let user_id = local_user(&db, "ada", false).await;
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let link_id = make_link(&db, user_id, "link-secret", now).await;
+    db.connection()
+        .execute_unprepared(
+            "CREATE FUNCTION refuse_identity_insert() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN RAISE EXCEPTION 'the identity store is broken' USING ERRCODE = 'check_violation'; \
+             END; $$; \
+             CREATE TRIGGER refuse_identity_insert BEFORE INSERT ON user_identities \
+             FOR EACH ROW EXECUTE FUNCTION refuse_identity_insert();",
+        )
+        .await
+        .expect("the identity write blocker installs");
+
+    let result = federated::sign_in(
+        db.connection(),
+        &identity("sub-broken"),
+        Some(link_id),
+        facts(),
+        now,
+    )
+    .await;
+    assert!(
+        matches!(result, Err(AuthError::Database(_))),
+        "a non-conflict identity write failure fails the login: {result:?}"
+    );
+    let identities = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT count(*) AS total FROM user_identities".to_owned(),
+        ))
+        .await
+        .expect("identity count")
+        .expect("one row")
+        .try_get::<i64>("", "total")
+        .expect("total");
+    assert_eq!(identities, 0, "the failed login writes no identity");
+    let local = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!("SELECT password_hash IS NOT NULL AS local FROM users WHERE id = {user_id}"),
+        ))
+        .await
+        .expect("user read")
+        .expect("one row")
+        .try_get::<bool>("", "local")
+        .expect("local");
+    assert!(local, "the failed conversion keeps the password");
+    assert!(
+        link::preview(db.connection(), "link-secret", now)
+            .await
+            .expect("preview")
+            .is_some(),
+        "the failed login leaves the link live"
     );
 }
 
@@ -1254,4 +1317,242 @@ async fn sign_in_refuses_when_rows_change_between_the_unlocked_read_and_the_lock
         outcome,
         SignInOutcome::Refused(SignInRefusal::UnknownIdentity)
     );
+}
+
+/// A local admin with a stored placeholder password hash.
+async fn race_local_admin(db: &TestDb, name: &str) -> i64 {
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!(
+                "INSERT INTO users \
+                 (username, username_key, password_hash, must_change_password, access_level, \
+                  all_repos, created_at, created_by_name) \
+                 VALUES ('{name}', '{}', '$argon2id$placeholder', FALSE, 'admin', TRUE, now(), 'test') \
+                 RETURNING id",
+                name.to_lowercase()
+            ),
+        ))
+        .await
+        .expect("the local admin inserts")
+        .expect("one id row");
+    row.try_get("", "id").expect("an id")
+}
+
+/// A federated admin with an identity row and no password.
+async fn race_federated_admin(db: &TestDb, name: &str) -> i64 {
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!(
+                "INSERT INTO users \
+                 (username, username_key, password_hash, must_change_password, access_level, \
+                  all_repos, created_at, created_by_name) \
+                 VALUES ('{name}', '{}', NULL, FALSE, 'admin', TRUE, now(), 'test') RETURNING id",
+                name.to_lowercase()
+            ),
+        ))
+        .await
+        .expect("the federated admin inserts")
+        .expect("one id row");
+    let id: i64 = row.try_get("", "id").expect("an id");
+    db.connection()
+        .execute_unprepared(&format!(
+            "INSERT INTO user_identities \
+             (user_id, issuer, subject, groups, created_at, updated_at) \
+             VALUES ({id}, 'https://issuer.example', '{name}-sub', NULL, now(), now())"
+        ))
+        .await
+        .expect("the identity inserts");
+    id
+}
+
+/// A one-connection session whose `application_name` is `name`.
+async fn race_named_session(db: &TestDb, name: &str) -> sea_orm::DatabaseConnection {
+    let session = connect_session(db.url(), DbSettings::default())
+        .await
+        .expect("a session opens");
+    session
+        .execute_unprepared(&format!(
+            "SELECT set_config('application_name', '{name}', false)"
+        ))
+        .await
+        .expect("the application name sets");
+    session
+}
+
+/// Takes a session advisory lock on its own connection.
+async fn race_hold_lock(db: &TestDb, key: i64) -> sea_orm::DatabaseConnection {
+    let session = connect_session(db.url(), DbSettings::default())
+        .await
+        .expect("a holder session opens");
+    session
+        .execute_unprepared(&format!("SELECT pg_advisory_lock({key})"))
+        .await
+        .expect("the holder takes the advisory lock");
+    session
+}
+
+/// Releases the lock and closes the holder session.
+async fn race_release_lock(session: sea_orm::DatabaseConnection, key: i64) {
+    session
+        .execute_unprepared(&format!("SELECT pg_advisory_unlock({key})"))
+        .await
+        .expect("the holder releases the advisory lock");
+    session.close().await.expect("the holder session closes");
+}
+
+/// Waits until session `app` waits on advisory lock `key`.
+async fn race_wait_lock(db: &TestDb, app: &str, key: i64) {
+    let connection = db.connection().clone();
+    let app = app.to_owned();
+    wait_until("the named session waits on the advisory lock", || {
+        let connection = connection.clone();
+        let app = app.clone();
+        async move {
+            let row = connection
+                .query_one_raw(Statement::from_string(
+                    sea_orm::DbBackend::Postgres,
+                    format!(
+                        "SELECT count(*)::bigint AS n \
+                           FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid \
+                          WHERE a.datname = current_database() \
+                            AND a.application_name = '{app}' \
+                            AND a.wait_event_type = 'Lock' \
+                            AND l.locktype = 'advisory' AND NOT l.granted \
+                            AND l.classid = 0 AND l.objid::bigint = {key} AND l.objsubid = 1"
+                    ),
+                ))
+                .await
+                .expect("the lock wait query runs")
+                .expect("the lock wait query answers");
+            row.try_get::<i64>("", "n").expect("a count") > 0
+        }
+    })
+    .await;
+}
+
+/// Overlapping admin changes cannot remove the last active local admin.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the scenario stages three overlapping changes and checks the stored admins"
+)]
+async fn overlapping_admin_changes_keep_one_active_local_admin() {
+    const SNAPSHOT_KEY: i64 = 726_320_201;
+    const TARGET_LOCK_KEY: i64 = 726_320_202;
+
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let x = race_local_admin(&db, "target-admin").await;
+    let y = race_local_admin(&db, "other-admin").await;
+    let z = race_federated_admin(&db, "maker-admin").await;
+
+    db_auth::disable_user(db.connection(), x, &Caller::cli(), None, now)
+        .await
+        .expect("X disables while Y is active");
+    assert!(
+        db_auth::has_active_local_admin(db.connection())
+            .await
+            .expect("the admin check reads")
+    );
+
+    db.connection()
+        .execute_unprepared(&format!(
+            "CREATE FUNCTION pause_delete_user() RETURNS boolean LANGUAGE plpgsql AS $$ \
+             DECLARE q text; \
+             BEGIN \
+               IF current_setting('application_name', true) = 'delete-x' THEN \
+                 q := current_query(); \
+                 IF q ILIKE '%password_hash IS NOT NULL ORDER BY id FOR UPDATE%' THEN \
+                   PERFORM pg_advisory_xact_lock({SNAPSHOT_KEY}); \
+                 ELSIF q ILIKE '%SELECT 1 FROM users WHERE id =%FOR UPDATE%' \
+                    OR q ILIKE '%SELECT id FROM users WHERE id = %FOR UPDATE%' THEN \
+                   PERFORM pg_advisory_xact_lock({TARGET_LOCK_KEY}); \
+                 END IF; \
+               END IF; \
+               RETURN true; \
+             END $$; \
+             ALTER TABLE users ENABLE ROW LEVEL SECURITY; \
+             ALTER TABLE users FORCE ROW LEVEL SECURITY; \
+             CREATE POLICY pause_users ON users FOR ALL \
+             USING (pause_delete_user()) WITH CHECK (true)"
+        ))
+        .await
+        .expect("the pause policy installs");
+    let role = format!("pause_role_{}", database_name(&db).await);
+    db.connection()
+        .execute_unprepared(&format!(
+            "CREATE ROLE {role} NOLOGIN NOSUPERUSER NOBYPASSRLS; \
+             GRANT USAGE ON SCHEMA public TO {role}; \
+             GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO {role}; \
+             GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO {role}; \
+             GRANT EXECUTE ON FUNCTION pause_delete_user() TO {role}"
+        ))
+        .await
+        .expect("the limited role installs");
+    let snapshot_holder = race_hold_lock(&db, SNAPSHOT_KEY).await;
+    let target_holder = race_hold_lock(&db, TARGET_LOCK_KEY).await;
+
+    let delete_db = race_named_session(&db, "delete-x").await;
+    delete_db
+        .execute_unprepared(&format!("SET ROLE {role}"))
+        .await
+        .expect("the delete session takes the limited role");
+    let delete_x = tokio::spawn(async move {
+        db_auth::delete_user(&delete_db, x, &Caller::cli(), None, now).await
+    });
+    race_wait_lock(&db, "delete-x", SNAPSHOT_KEY).await;
+
+    db_auth::set_password_hash(
+        db.connection(),
+        z,
+        "$argon2id$made-local".to_owned(),
+        false,
+        &Caller::cli(),
+        None,
+        now,
+    )
+    .await
+    .expect("Z becomes local");
+    db_auth::disable_user(db.connection(), y, &Caller::cli(), None, now)
+        .await
+        .expect("Y disables while Z is active");
+    race_release_lock(snapshot_holder, SNAPSHOT_KEY).await;
+    race_wait_lock(&db, "delete-x", TARGET_LOCK_KEY).await;
+
+    db_auth::enable_user(db.connection(), x, &Caller::cli(), None, now)
+        .await
+        .expect("X is enabled again");
+    db_auth::disable_user(db.connection(), z, &Caller::cli(), None, now)
+        .await
+        .expect("Z disables while X is active");
+    race_release_lock(target_holder, TARGET_LOCK_KEY).await;
+
+    let result = delete_x.await.expect("the delete task finishes");
+    assert!(
+        matches!(result, Err(AuthError::Conflict(_))),
+        "the delete refuses to remove the last active local admin, got {result:?}"
+    );
+    assert!(
+        db_auth::has_active_local_admin(db.connection())
+            .await
+            .expect("the admin check reads"),
+        "an active local admin remains"
+    );
+    assert_eq!(
+        db_auth::get_user(db.connection(), x, now)
+            .await
+            .expect("X reads")
+            .expect("X remains")
+            .disabled_at,
+        None,
+        "X remains enabled"
+    );
+    db.connection()
+        .execute_unprepared(&format!("DROP OWNED BY {role}; DROP ROLE {role}"))
+        .await
+        .expect("the limited role drops");
 }

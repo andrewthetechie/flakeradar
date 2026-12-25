@@ -452,20 +452,22 @@ async fn file_batch(
     health: &mut Health,
 ) -> BatchReport {
     let mut report = BatchReport::default();
-    for request in batch {
+    for (index, request) in batch.iter().enumerate() {
         if stop.is_cancelled() {
             tracing::info!(
                 name: "tracker.filing.stopped",
                 entity = request.target.as_str(),
                 "stopping the issue-filing batch: leadership ended"
             );
+            let remaining = batch.get(index..).unwrap_or_default();
+            mark_pending_creates(db, remaining, &report.skipped, clock).await;
             report.stopped = Some(BatchStop::Stopped);
             break;
         }
         if report.skipped.contains(&request.repo) {
             continue;
         }
-        match file_one(db, &request, client, issue_label, clock, health).await {
+        match file_one(db, request, client, issue_label, clock, health).await {
             Filed::Linked(entity_id) => {
                 report.linked.insert(entity_id);
             }
@@ -480,6 +482,45 @@ async fn file_batch(
         }
     }
     report
+}
+
+/// Leaves a pending create row for every candidate a stopped batch did not reach.
+///
+/// The row is the durable hand-back: a new leader reads it and files the row,
+/// even when the stopped process ends before another leadership term starts.
+async fn mark_pending_creates(
+    db: &DatabaseConnection,
+    remaining: &[FileRequest],
+    skipped_repos: &std::collections::BTreeSet<String>,
+    clock: &SharedClock,
+) {
+    let now = clock.now().with_timezone(&Utc);
+    for request in remaining {
+        if skipped_repos.contains(&request.repo) {
+            continue;
+        }
+        if let Err(error) = tracker_write_keys::key_for(
+            db,
+            issue_target(request),
+            tracker_write_keys::Operation::Create,
+            request.tracker_id,
+            &request.destination,
+            "",
+            now,
+        )
+        .await
+        {
+            tracing::warn!(
+                name: "tracker.filing.key_failed",
+                entity = request.target.as_str(),
+                entity_id = request.entity_id,
+                repo = %request.repo,
+                error = %error,
+                "Tracker issue filing could not store its pending write before stopping"
+            );
+            break;
+        }
+    }
 }
 
 /// Records a batch's success or error on its Tracker, once per pass.
@@ -528,6 +569,33 @@ async fn file_one(
     clock: &SharedClock,
     health: &mut Health,
 ) -> Filed {
+    // Re-read the link state right before this candidate's call: a link a
+    // person added after the batch read stops the create. Only a link added
+    // during the call itself remains an open window.
+    match issue_links::has_live_link(db, issue_target(request)).await {
+        Ok(true) => {
+            tracing::warn!(
+                name: "tracker.filing.already_linked",
+                entity = request.target.as_str(),
+                entity_id = request.entity_id,
+                destination = %request.destination,
+                "a live Issue link appeared before the create; skipped it"
+            );
+            return Filed::Next;
+        }
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(
+                name: "tracker.filing.link_check_unreadable",
+                entity = request.target.as_str(),
+                entity_id = request.entity_id,
+                repo = %request.repo,
+                error = %error,
+                "Tracker issue filing could not check for a live Issue link; skipped the row"
+            );
+            return Filed::Next;
+        }
+    }
     if let Some(close) = &request.reopen {
         match reopen_one(db, request, close, client, clock, health).await {
             Reopened::Decided(filed) => return filed,
@@ -555,6 +623,19 @@ async fn file_one(
                     &error,
                 )
                 .await;
+            } else if !error.keeps_idempotency_key()
+                && let Err(clear_error) = tracker_write_keys::clear_for_target(
+                    db,
+                    issue_target(request),
+                    tracker_write_keys::Operation::Create,
+                )
+                .await
+            {
+                tracing::warn!(
+                    name: "tracker.write_key.clear_failed",
+                    error = %clear_error,
+                    "Tracker write key could not be cleared after a permanent refusal"
+                );
             }
             create_failure(request, &error)
         }
@@ -1148,11 +1229,53 @@ async fn commit_filed_link(
             return FiledLink::StoreFailed(error);
         }
     };
-    if let Some((key, operation)) = key
-        && let Err(error) =
+    // A vanished row or Tracker can end in a foreign-key violation that leaves the
+    // transaction aborted; the read path's early answer rolls back a clean one.
+    if matches!(
+        outcome,
+        issue_links::StoreFiled::EntityGone | issue_links::StoreFiled::TrackerGone
+    ) {
+        let _ = transaction.rollback().await;
+        return if matches!(outcome, issue_links::StoreFiled::EntityGone) {
+            FiledLink::RowGone
+        } else {
+            FiledLink::TrackerGone
+        };
+    }
+    let cleared = match key {
+        Some((key, tracker_write_keys::Operation::Create)) => {
+            tracker_write_keys::clear_matching(
+                &transaction,
+                issue_target(request),
+                tracker_write_keys::Operation::Create,
+                key,
+            )
+            .await
+        }
+        Some((key, operation)) => {
+            if let Err(error) = tracker_write_keys::clear_for_target(
+                &transaction,
+                issue_target(request),
+                tracker_write_keys::Operation::Create,
+            )
+            .await
+            {
+                let _ = transaction.rollback().await;
+                return FiledLink::StoreFailed(error);
+            }
             tracker_write_keys::clear_matching(&transaction, issue_target(request), operation, key)
                 .await
-    {
+        }
+        None => {
+            tracker_write_keys::clear_for_target(
+                &transaction,
+                issue_target(request),
+                tracker_write_keys::Operation::Create,
+            )
+            .await
+        }
+    };
+    if let Err(error) = cleared {
         let _ = transaction.rollback().await;
         return FiledLink::StoreFailed(error);
     }
@@ -1169,19 +1292,58 @@ async fn commit_filed_link(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::time::Duration;
+
+    use chrono::Utc;
     use flakeradar_core::model::EntityKind;
     use flakeradar_core::tracker::TrackerKind;
-    use flakeradar_test_support::{TestDb, system_clock};
+    use flakeradar_db::issue_links::IssueTarget;
+    use flakeradar_db::tracker_write_keys::{self, IdempotencyKey};
+    use flakeradar_test_support::{
+        CapturedLog, TestDb, make_project, make_test_case, make_tracker, system_clock,
+    };
+    use sea_orm::{ConnectionTrait as _, DbBackend, Statement};
+    use tokio_util::sync::CancellationToken;
 
-    use super::{FileRequest, Filed, Health, file_one};
+    use super::{
+        FileRequest, Filed, FiledLink, Health, NewLink, commit_filed_link, file_batch, file_one,
+    };
     use crate::trackers::policy::{BatchStop, Verdict};
     use crate::trackers::{
         CloseReason, CreateIssue, CreatedIssue, IssueOutcome, IssueRef, Tracker, TrackerError,
         TrackerLimits,
     };
 
-    /// A Tracker whose create fails with a chosen verdict.
-    struct CreatedRefusal(Verdict);
+    /// A Tracker whose create fails with a chosen verdict and optional stop signal.
+    struct CreatedRefusal {
+        verdict: Verdict,
+        status: Option<u16>,
+        requires_key: bool,
+        cancel: Option<CancellationToken>,
+    }
+
+    impl CreatedRefusal {
+        /// The refusal whose answer is a 201 with no issue number.
+        fn new(verdict: Verdict) -> Self {
+            Self {
+                verdict,
+                status: Some(201),
+                requires_key: false,
+                cancel: None,
+            }
+        }
+
+        /// A permanent 422 refusal that clears the pending create.
+        fn permanent() -> Self {
+            Self {
+                verdict: Verdict::Other,
+                status: Some(422),
+                requires_key: false,
+                cancel: None,
+            }
+        }
+    }
 
     impl Tracker for CreatedRefusal {
         fn name(&self) -> &'static str {
@@ -1204,18 +1366,32 @@ mod tests {
             Box::pin(async { Ok("connected".to_owned()) })
         }
 
+        fn requires_idempotency_key(&self) -> bool {
+            self.requires_key
+        }
+
         fn create_issue<'a>(
             &'a self,
             _req: CreateIssue<'a>,
         ) -> crate::BoxFuture<'a, Result<CreatedIssue, TrackerError>> {
-            let verdict = self.0;
+            let verdict = self.verdict;
+            let status = self.status;
+            let cancel = self.cancel.clone();
             Box::pin(async move {
+                if let Some(stop) = cancel {
+                    stop.cancel();
+                }
+                let detail = if status == Some(201) {
+                    "a rate-limited answer with status 201".to_owned()
+                } else {
+                    format!("a permanent refusal with status {}", status.unwrap_or(0))
+                };
                 Err(TrackerError {
                     verdict,
-                    retry_after: Some(std::time::Duration::from_secs(60)),
-                    detail: "a rate-limited answer with status 201".to_owned(),
-                    remaining: Some("0".to_owned()),
-                    status: Some(201),
+                    retry_after: (status == Some(201)).then(|| Duration::from_secs(60)),
+                    detail,
+                    remaining: (status == Some(201)).then(|| "0".to_owned()),
+                    status,
                     unstamped: false,
                 })
             })
@@ -1285,7 +1461,7 @@ mod tests {
         let filed = file_one(
             db.connection(),
             &request,
-            &CreatedRefusal(Verdict::RateLimited),
+            &CreatedRefusal::new(Verdict::RateLimited),
             "flakeradar",
             &clock,
             &mut health,
@@ -1299,6 +1475,39 @@ mod tests {
             health.error.as_deref(),
             Some("a rate-limited answer with status 201")
         );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_link_check_skips_the_row_without_a_create() {
+        let db = TestDb::new().await.expect("a test database");
+        db.connection()
+            .execute_unprepared("ALTER TABLE issue_links RENAME TO issue_links_hidden")
+            .await
+            .expect("the table is hidden");
+        let request = FileRequest::new(
+            EntityKind::Test,
+            1,
+            "acme/app".to_owned(),
+            "title".to_owned(),
+            "body".to_owned(),
+        );
+        let clock = system_clock();
+        let mut health = Health::default();
+        let filed = file_one(
+            db.connection(),
+            &request,
+            &CreatedRefusal::new(Verdict::Unreachable),
+            "flakeradar",
+            &clock,
+            &mut health,
+        )
+        .await;
+        assert!(
+            matches!(filed, Filed::Next),
+            "a failed link check skips the row instead of creating an issue"
+        );
+        assert!(health.error.is_none(), "the Tracker was not called");
+        assert!(!health.accepted);
     }
 
     #[tokio::test]
@@ -1316,7 +1525,7 @@ mod tests {
         let filed = file_one(
             db.connection(),
             &request,
-            &CreatedRefusal(Verdict::Accepted),
+            &CreatedRefusal::new(Verdict::Accepted),
             "flakeradar",
             &clock,
             &mut health,
@@ -1330,5 +1539,274 @@ mod tests {
             health.error.as_deref(),
             Some("a rate-limited answer with status 201")
         );
+    }
+
+    #[tokio::test]
+    async fn a_stopped_batch_does_not_hand_back_a_skipped_repo() {
+        let db = TestDb::new().await.expect("a test database");
+        let tracker_id = make_tracker().create(&db).await.id;
+        let project_a = make_project()
+            .repo("acme/a")
+            .project("default")
+            .create(&db)
+            .await;
+        let project_b = make_project()
+            .repo("acme/b")
+            .project("default")
+            .create(&db)
+            .await;
+        let a1 = make_test_case(&project_a).name("a1").create(&db).await.id;
+        let a2 = make_test_case(&project_a).name("a2").create(&db).await.id;
+        let b1 = make_test_case(&project_b).name("b1").create(&db).await.id;
+        let clock = system_clock();
+        let stop = CancellationToken::new();
+        let stub = CreatedRefusal {
+            verdict: Verdict::RepoDenied,
+            status: Some(403),
+            requires_key: false,
+            cancel: Some(stop.clone()),
+        };
+        let mut first = FileRequest::new(
+            EntityKind::Test,
+            a1,
+            "acme/a".to_owned(),
+            "t1".to_owned(),
+            "b1".to_owned(),
+        );
+        first.tracker_id = tracker_id;
+        let mut second = FileRequest::new(
+            EntityKind::Test,
+            a2,
+            "acme/a".to_owned(),
+            "t2".to_owned(),
+            "b2".to_owned(),
+        );
+        second.tracker_id = tracker_id;
+        let mut third = FileRequest::new(
+            EntityKind::Test,
+            b1,
+            "acme/b".to_owned(),
+            "t3".to_owned(),
+            "b3".to_owned(),
+        );
+        third.tracker_id = tracker_id;
+        let now = clock.now().with_timezone(&Utc);
+        let mut health = Health::default();
+
+        let report = file_batch(
+            db.connection(),
+            vec![first, second, third],
+            &stub,
+            "flakeradar",
+            &clock,
+            &stop,
+            &mut health,
+        )
+        .await;
+        assert_eq!(report.stopped, Some(BatchStop::Stopped));
+        assert_eq!(report.skipped, BTreeSet::from(["acme/a".to_owned()]));
+        assert!(report.linked.is_empty());
+        assert!(health.error.is_some(), "the 403 was recorded");
+        let pending = tracker_write_keys::pending_creates(db.connection(), now)
+            .await
+            .expect("pending creates read");
+        assert_eq!(
+            pending,
+            vec![IssueTarget {
+                entity: EntityKind::Test,
+                entity_id: b1,
+            }],
+            "the skipped Repo is not handed back and the other Repo is"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_permanent_refusal_whose_pending_create_clear_fails_logs_and_skips_the_row() {
+        let db = TestDb::new().await.expect("a test database");
+        db.connection()
+            .execute_unprepared(
+                "ALTER TABLE tracker_write_keys RENAME TO tracker_write_keys_hidden",
+            )
+            .await
+            .expect("the table is hidden");
+        let request = FileRequest::new(
+            EntityKind::Test,
+            1,
+            "acme/app".to_owned(),
+            "title".to_owned(),
+            "body".to_owned(),
+        );
+        let clock = system_clock();
+        let mut health = Health::default();
+        let (filed, logged) = CapturedLog::during_call(async {
+            file_one(
+                db.connection(),
+                &request,
+                &CreatedRefusal::permanent(),
+                "flakeradar",
+                &clock,
+                &mut health,
+            )
+            .await
+        })
+        .await;
+        assert!(
+            matches!(filed, Filed::Next),
+            "a failed key clear still costs only this row"
+        );
+        assert!(
+            logged.contains("Tracker write key could not be cleared after a permanent refusal"),
+            "the failed clear is logged: {logged}"
+        );
+        assert!(
+            health
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("permanent refusal")),
+            "the refusal is recorded: {:?}",
+            health.error
+        );
+        let mut again = Health::default();
+        let second = file_one(
+            db.connection(),
+            &request,
+            &CreatedRefusal::permanent(),
+            "flakeradar",
+            &clock,
+            &mut again,
+        )
+        .await;
+        assert!(
+            matches!(second, Filed::Next),
+            "a repeated clear failure still costs only its row"
+        );
+        assert!(again.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_key_store_skips_the_row_and_logs() {
+        let db = TestDb::new().await.expect("a test database");
+        db.connection()
+            .execute_unprepared(
+                "ALTER TABLE tracker_write_keys RENAME TO tracker_write_keys_hidden",
+            )
+            .await
+            .expect("the table is hidden");
+        let request = FileRequest::new(
+            EntityKind::Test,
+            1,
+            "acme/app".to_owned(),
+            "title".to_owned(),
+            "body".to_owned(),
+        );
+        let clock = system_clock();
+        let stub = CreatedRefusal {
+            verdict: Verdict::Other,
+            status: Some(422),
+            requires_key: true,
+            cancel: None,
+        };
+        let mut health = Health::default();
+        let log = CapturedLog::install();
+        let filed = file_one(
+            db.connection(),
+            &request,
+            &stub,
+            "flakeradar",
+            &clock,
+            &mut health,
+        )
+        .await;
+        let logged = log.lines();
+        drop(log);
+        assert!(
+            matches!(filed, Filed::Next),
+            "a failed key store skips the row instead of creating without a key"
+        );
+        assert!(
+            logged.contains("Tracker issue filing could not store its write key"),
+            "the failed key store is logged: {logged}"
+        );
+        assert!(
+            health
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("could not store its write key")),
+            "the tracker health carries the failure: {:?}",
+            health.error
+        );
+        assert!(!health.accepted);
+        let mut again = Health::default();
+        let second = file_one(
+            db.connection(),
+            &request,
+            &stub,
+            "flakeradar",
+            &clock,
+            &mut again,
+        )
+        .await;
+        assert!(
+            matches!(second, Filed::Next),
+            "a repeated key store failure still skips the row"
+        );
+        assert!(again.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_failed_create_key_clear_while_storing_a_reopened_link_rolls_back() {
+        let db = TestDb::new().await.expect("a test database");
+        let tracker_id = make_tracker().create(&db).await.id;
+        let project = make_project()
+            .repo("acme/app")
+            .project("default")
+            .create(&db)
+            .await;
+        let test = make_test_case(&project).name("reopen").create(&db).await.id;
+        db.connection()
+            .execute_unprepared(
+                "ALTER TABLE tracker_write_keys RENAME TO tracker_write_keys_hidden",
+            )
+            .await
+            .expect("the table is hidden");
+        let mut request = FileRequest::new(
+            EntityKind::Test,
+            test,
+            "acme/app".to_owned(),
+            "title".to_owned(),
+            "body".to_owned(),
+        );
+        request.tracker_id = tracker_id;
+        let link = NewLink {
+            tracker_id,
+            destination: "acme/app".to_owned(),
+            issue_id: "77".to_owned(),
+            key: "77".to_owned(),
+            url: "https://github.com/acme/app/issues/77".to_owned(),
+        };
+        let key = IdempotencyKey::from_wire("reopen-key").expect("a valid key");
+        let outcome = commit_filed_link(
+            db.connection(),
+            &request,
+            &link,
+            Some((&key, tracker_write_keys::Operation::ReopenComment)),
+            &system_clock(),
+        )
+        .await;
+        assert!(
+            matches!(&outcome, FiledLink::StoreFailed(_)),
+            "a failed create-key clear fails the link store: {outcome:?}"
+        );
+        let row = db
+            .connection()
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                format!("SELECT count(*) AS total FROM issue_links WHERE test_case_id = {test}"),
+            ))
+            .await
+            .expect("the link count reads")
+            .expect("one row");
+        let total: i64 = row.try_get("", "total").expect("a count");
+        assert_eq!(total, 0, "the rolled-back store leaves no link behind");
     }
 }

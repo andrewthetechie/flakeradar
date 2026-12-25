@@ -2,7 +2,7 @@
 (* The weekly digest claim: crates/flakeradar-db/src/digest.rs
    claim_digest_slot and crates/flakeradar/src/digest.rs DigestShared::check.
    More than one server runs it at a time only while two believe they lead
-   (ReportQueue.finding-two-processors); the claim has to hold then too.
+   (ReportQueue.broken-no-processing-lock); the claim has to hold then too.
 
    Left out: several endpoints (each gets one POST, not retried), a schedule
    that differs between servers, a failed build (the slot stays claimed).

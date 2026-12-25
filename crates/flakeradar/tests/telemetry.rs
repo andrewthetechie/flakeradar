@@ -918,7 +918,7 @@ async fn report_processing_links_the_upload_across_instances_and_after_a_retry()
 
     // A second process reads the stored trace context from the database.
     let second = telemetry(&collector, &[]);
-    let outcome = DatabaseProcessor
+    let outcome = DatabaseProcessor::default()
         .process_next(db.connection().clone(), ProcessingSettings::default())
         .await
         .expect("the claim answers")
@@ -979,7 +979,7 @@ async fn report_processing_links_the_upload_across_instances_and_after_a_retry()
         .find(|span| span.name == "POST /api/reports/{report_id}/retry")
         .map(|span| span.trace_id)
         .expect("the retry request span");
-    let outcome = DatabaseProcessor
+    let outcome = DatabaseProcessor::default()
         .process_next(db.connection().clone(), ProcessingSettings::default())
         .await
         .expect("the claim answers")
@@ -1023,7 +1023,7 @@ async fn report_processing_succeeds_with_a_broken_collector() {
             .create(&db)
             .await;
         within("the processing", Duration::from_secs(10), async {
-            let outcome = DatabaseProcessor
+            let outcome = DatabaseProcessor::default()
                 .process_next(db.connection().clone(), ProcessingSettings::default())
                 .await
                 .expect("the claim answers")
@@ -1160,6 +1160,13 @@ async fn stdout_of_a_run(export: bool) -> Vec<String> {
             .expect("the server answers");
         let summary: serde_json::Value = reply.json().await.expect("a summary");
         summary.get("pending") == Some(&json!(0))
+    })
+    .await;
+    // The first Tracker sync runs in the leader's Tracker task, not in the
+    // Report's path, so wait for its line before stopping the server.
+    wait_until("the first Tracker sync completes", || async {
+        test.stdout()
+            .contains("Tracker batch finished operation=Sync")
     })
     .await;
     stop.send(()).expect("the server is running");

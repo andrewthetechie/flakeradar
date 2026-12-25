@@ -188,8 +188,11 @@ force:
 ## More than one replica
 
 You can run more than one replica against one database. Only the process that
-holds the advisory lock of the report processor processes reports. The MCP
-server is stateless, so no sticky routing is necessary.
+holds the advisory lock of the report processor processes reports. Each
+Report-processing transaction and each retention prune round also takes the
+transaction-scoped lock `726300005`, so when every replica runs 0.6.1 a replica
+whose processor-lock session died cannot commit processing work next to the new
+leader. The MCP server is stateless, so no sticky routing is necessary.
 
 ## Use an empty database
 

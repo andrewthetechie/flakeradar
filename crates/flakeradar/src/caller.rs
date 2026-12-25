@@ -425,20 +425,19 @@ pub fn client_ip(peer: Option<IpAddr>, headers: &HeaderMap, proxies: &[IpNet]) -
     if !proxies.iter().any(|net| net.contains(&peer)) {
         return Some(peer.to_string());
     }
-    let forwarded: Vec<&str> = headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|text| text.split(','))
-        .collect();
-    for entry in forwarded.iter().rev() {
-        // What is left of an unreadable entry came through it, so none of it is
-        // believed.
-        let Some(address) = forwarded_address(entry) else {
-            break;
+    // Read the header lines and entries from right to left. What is left of an
+    // unreadable line or entry came through it, so none of it is believed.
+    for value in headers.get_all("x-forwarded-for").iter().rev() {
+        let Some(text) = value.to_str().ok() else {
+            return Some(peer.to_string());
         };
-        if !proxies.iter().any(|net| net.contains(&address)) {
-            return Some(address.to_string());
+        for entry in text.split(',').rev() {
+            let Some(address) = forwarded_address(entry) else {
+                return Some(peer.to_string());
+            };
+            if !proxies.iter().any(|net| net.contains(&address)) {
+                return Some(address.to_string());
+            }
         }
     }
     Some(peer.to_string())
@@ -480,7 +479,9 @@ mod tests {
     use flakeradar_core::auth::{AccessLevel, Caller, Scope};
     use ipnet::IpNet;
 
-    use super::{Auth, bearer_token, client_ip, origin_matches_settings, session_cookie};
+    use super::{
+        Auth, bearer_token, client_ip, origin_matches_settings, refuse_token, session_cookie,
+    };
     use crate::settings::{PublicUrl, Settings};
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
@@ -530,6 +531,33 @@ mod tests {
         assert_eq!(
             client_ip(Some(peer), &bad, &proxies),
             Some(peer.to_string())
+        );
+    }
+
+    #[test]
+    fn a_trusted_peer_without_a_forwarded_header_is_the_client() {
+        let headers = HeaderMap::new();
+        let peer: IpAddr = "10.0.0.5".parse().expect("an address");
+        let proxies = vec!["10.0.0.0/8".parse::<IpNet>().expect("a CIDR")];
+        assert_eq!(
+            client_ip(Some(peer), &headers, &proxies),
+            Some(peer.to_string())
+        );
+    }
+
+    #[test]
+    fn an_unreadable_forwarded_header_line_is_not_believed() {
+        let mut forwarded = HeaderMap::new();
+        forwarded.append(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"198.51.100.7, \xff").expect("an opaque header value"),
+        );
+        let peer: IpAddr = "10.0.0.5".parse().expect("an address");
+        let proxies = vec!["10.0.0.0/8".parse::<IpNet>().expect("a CIDR")];
+        assert_eq!(
+            client_ip(Some(peer), &forwarded, &proxies),
+            Some(peer.to_string()),
+            "nothing left of an unreadable header line is believed"
         );
     }
 
@@ -790,5 +818,33 @@ mod tests {
             .require_admin_session_for(&state, "user.create", None)
             .await
             .expect("admin");
+    }
+
+    #[tokio::test]
+    async fn a_failed_token_lookup_while_refusing_a_token_answers_500_and_logs() {
+        use flakeradar_test_support::{CapturedLog, TestDb};
+        use sea_orm::ConnectionTrait as _;
+
+        let db = TestDb::new().await.expect("a test database");
+        db.connection()
+            .execute_unprepared("ALTER TABLE api_token_secrets RENAME TO api_token_secrets_hidden")
+            .await
+            .expect("the secret table is hidden");
+        let state = crate::app::AppState::new(
+            db.connection().clone(),
+            std::sync::Arc::new(Settings::default()),
+        )
+        .expect("the app state builds");
+        let (error, logged) =
+            CapturedLog::during_call(refuse_token(&state, "flkr_unknown", None)).await;
+        assert_eq!(
+            error.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "a lookup failure while refusing a token is a server error, not a 401: {logged}"
+        );
+        assert!(
+            logged.contains("resolving the Caller failed"),
+            "the resolver failure is logged: {logged}"
+        );
     }
 }

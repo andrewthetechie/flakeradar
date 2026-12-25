@@ -12,7 +12,7 @@ That is not a proof for more servers, Reports or requests.
 | `SignIn`, `LoginLink` | Second login step and the single-use login link |
 | `Filing` | Issue filing, idempotency keys, link sync |
 | `BatchQueue` | The in-memory queue of the Tracker task |
-| `ProviderLogin` | Concurrent provider logins |
+| `ProviderLogin`, `MappedAccess` | Concurrent provider logins, and the access a login writes |
 | `Sessions` | Session creation against disable, password and 2FA changes |
 | `LastAdmin` | The "one active local admin remains" guard |
 | `Digest` | The weekly digest claim |
@@ -42,9 +42,19 @@ when the answer differs.
 - `*.safety`, `*.liveness` and other `pass` files: the properties hold.
 - `*.broken-*`: one guard is removed, and TLC must find the violation.
 - `*.finding-*` and `*.window-*`: the code as written, or an accepted gap, breaks
-  the property. When you fix one, change its file to `pass`.
-  `ReportQueue.manual-guarded`, `Filing.recheck-closes-batch-window` and
-  `LastAdmin.locked-target` model a possible fix that the code does not have.
+  the property. A fixed finding has a plain-name `pass` configuration and keeps
+  its old case as a `*.broken-*` file.
+  `ReportQueue.manual-guarded` models a possible fix that the code does not
+  have.
+
+The `ReportQueue` session advisory lock alone no longer carries
+`OneProcessor`: a processing transaction holds the transaction processing lock
+from the claim through commit. The session lock stays because it elects the
+leader that starts and stops the leader tasks. `ReportQueue.broken-no-advisory-lock`
+and `ReportQueue.broken-no-row-lock` were removed because neither removal makes
+a modeled property fail while the processing lock is on;
+`ReportQueue.broken-no-processing-lock` fails `OneProcessor`, and the
+`broken-no-load-lock-*` pair fail the manual-write properties.
 
 When you change one of the modeled functions, change its action too. Nothing
 checks that the models still match the code.
