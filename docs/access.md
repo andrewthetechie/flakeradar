@@ -78,7 +78,7 @@ For the interactive prompt:
 ```bash
 docker run --rm -it \
   -e FLAKERADAR_DATABASE_URL='postgresql://flakeradar:flakeradar@db.example.com:5432/flakeradar' \
-  ghcr.io/andrewthetechie/flakeradar:0.6.0 admin create admin
+  ghcr.io/andrewthetechie/flakeradar:0.6.1 admin create admin
 ```
 
 To send the password through standard input:
@@ -86,7 +86,7 @@ To send the password through standard input:
 ```bash
 printf '%s\n' "$ADMIN_PASSWORD" | docker run --rm -i \
   -e FLAKERADAR_DATABASE_URL='postgresql://flakeradar:flakeradar@db.example.com:5432/flakeradar' \
-  ghcr.io/andrewthetechie/flakeradar:0.6.0 admin create admin
+  ghcr.io/andrewthetechie/flakeradar:0.6.1 admin create admin
 ```
 
 Use a database URL that the container can reach. `-i` keeps standard input open for the password. `-it` allocates a terminal for the prompt.
@@ -136,7 +136,7 @@ Plain Docker:
 ```bash
 docker run --rm -it \
   -e FLAKERADAR_DATABASE_URL='postgresql://flakeradar:flakeradar@db.example.com:5432/flakeradar' \
-  ghcr.io/andrewthetechie/flakeradar:0.6.0 admin reset-password admin --clear-2fa
+  ghcr.io/andrewthetechie/flakeradar:0.6.1 admin reset-password admin --clear-2fa
 ```
 
 Each command prompts for the new password twice, or reads one line from standard input. The password must follow the password policy.

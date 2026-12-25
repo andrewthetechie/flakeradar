@@ -96,11 +96,11 @@ docker run -d --name flakeradar-pg -p 127.0.0.1:5432:5432 \
   postgres:19-alpine
 DATABASE_URL="postgresql://flakeradar:$PG_PASSWORD@127.0.0.1:5432/flakeradar"
 
-# 2. The binary for your platform, from the newest release (0.6.0 here).
+# 2. The binary for your platform, from the newest release (0.6.1 here).
 TARGET=aarch64-apple-darwin      # your target, from the table above
-gh release download v0.6.0 --repo andrewthetechie/flakeradar \
-  --pattern "flakeradar-0.6.0-$TARGET.tar.gz"
-tar -xzf "flakeradar-0.6.0-$TARGET.tar.gz"
+gh release download v0.6.1 --repo andrewthetechie/flakeradar \
+  --pattern "flakeradar-0.6.1-$TARGET.tar.gz"
+tar -xzf "flakeradar-0.6.1-$TARGET.tar.gz"
 
 # 3. Create the first admin. The CLI connects to the database and applies
 #    migrations itself, so it can run before the server. It prompts for a
@@ -121,9 +121,9 @@ provenance attestation. Check both, to prove that the file is intact and that
 GitHub Actions built it from this repository:
 
 ```bash
-gh attestation verify flakeradar-0.6.0-x86_64-unknown-linux-musl.tar.gz \
+gh attestation verify flakeradar-0.6.1-x86_64-unknown-linux-musl.tar.gz \
   --repo andrewthetechie/flakeradar
-sha256sum -c flakeradar-0.6.0-x86_64-unknown-linux-musl.tar.gz.sha256
+sha256sum -c flakeradar-0.6.1-x86_64-unknown-linux-musl.tar.gz.sha256
 # macOS: shasum -a 256 -c ...
 ```
 

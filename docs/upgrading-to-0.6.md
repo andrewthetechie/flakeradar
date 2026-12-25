@@ -104,7 +104,7 @@ Run the Docker Compose commands on this page in the directory that holds
 
    ```bash
    git fetch --tags &&
-     git checkout v0.6.0 &&
+     git checkout v0.6.1 &&
      docker compose up -d --build
    ```
 
