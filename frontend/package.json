@@ -20,8 +20,8 @@
     "e2e:all": "playwright test"
   },
   "dependencies": {
-    "@fontsource-variable/ibm-plex-sans": "^5.3.0",
-    "@fontsource/ibm-plex-mono": "^5.3.0",
+    "@fontsource-variable/ibm-plex-sans": "^6.0.0",
+    "@fontsource/ibm-plex-mono": "^6.0.0",
     "altcha": "^3.9.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
