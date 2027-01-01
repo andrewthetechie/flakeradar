@@ -63,7 +63,7 @@ log = { version = "0.4", default-features = false }
 memchr = { version = "2", default-features = false }
 mime_guess = { version = "2", default-features = false }
 openidconnect = { version = "4.1", default-features = false }
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { version = "3.0", default-features = false }
 # OpenTelemetry (#433). The five `opentelemetry*` crates and
 # `tracing-opentelemetry` move together: each release pins the API version.
 opentelemetry = { version = "0.33", default-features = false }
@@ -78,7 +78,7 @@ reqwest = { version = "0.13", default-features = false }
 rmcp = { version = "3", default-features = false }
 rand = { version = "0.10", default-features = false }
 roxmltree = { version = "0.21", default-features = false }
-rpassword = { version = "7", default-features = false }
+rpassword = { version = "8", default-features = false }
 rust-embed = { version = "8", default-features = false }
 sea-orm = { version = "2", default-features = false }
 sea-orm-migration = { version = "2", default-features = false }
